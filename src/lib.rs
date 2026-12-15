@@ -1,0 +1,71 @@
+mod commands;
+mod error;
+mod format;
+mod input;
+mod pool;
+mod run;
+
+use dekopon_provider_sdk::provider::{
+    self, Capability, Proposal, Provider, Stdout, Storage, Usage, Workspace,
+};
+use dekopon_provider_sdk::{EffectKind, RiskLevel};
+
+pub use error::{FsError, Op};
+pub use input::{ReadInput, Slice, WriteInput};
+pub use pool::{CHUNK, Pool, READ_LIMIT, WRITE_LIMIT};
+pub use run::{read, write};
+
+pub struct FsProvider;
+
+/// `fs.read`: ls, cat, stat, du and df.
+pub struct Read;
+
+/// `fs.write`: put, mkdir, rm and mv.
+pub struct Write;
+
+impl Provider for FsProvider {
+    const ID: &'static str = "fs";
+    const COMMAND_WORDS: &'static [&'static str] = &["fs"];
+    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, mkdir, rm and mv change it";
+    type Args = commands::Fs;
+    type Capabilities = (Read, Write);
+
+    fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
+        commands::propose(args, stdin_piped)
+    }
+}
+
+impl Capability for Read {
+    type Provider = FsProvider;
+    const NAME: &'static str = "read";
+    const DESCRIPTION: &'static str = "List, print, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = ReadInput;
+    type Needs = Storage<Workspace>;
+    type Error = FsError;
+
+    fn run(input: Self::Input, pool: Self::Needs, out: &mut Stdout) -> Result<(), Self::Error> {
+        read(&pool, &input, out)
+    }
+}
+
+impl Capability for Write {
+    type Provider = FsProvider;
+    const NAME: &'static str = "write";
+    const DESCRIPTION: &'static str = "Save piped stdin to a file, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved file replaces the old one only when the invocation succeeds";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = WriteInput;
+    type Needs = Storage<Workspace>;
+    type Error = FsError;
+
+    fn run(input: Self::Input, pool: Self::Needs, _out: &mut Stdout) -> Result<(), Self::Error> {
+        write(&pool, &input, provider::stdin())
+    }
+}
+
+#[allow(unsafe_code)]
+mod export {
+    dekopon_provider_sdk::export!(super::FsProvider);
+}

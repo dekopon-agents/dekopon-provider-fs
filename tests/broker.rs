@@ -1,0 +1,164 @@
+//! The command line the agent types, as the broker proposes it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use dekopon_fs_provider::FsProvider;
+use dekopon_provider_sdk::{CommandRunOutcome, provider};
+use serde_json::{Value, json};
+
+fn propose(words: &[&str], piped: bool) -> CommandRunOutcome {
+    let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    provider::command::<FsProvider>(&argv, piped)
+}
+
+fn proposed(words: &[&str], piped: bool) -> (String, Value) {
+    match propose(words, piped) {
+        CommandRunOutcome::Proposed {
+            capability,
+            input,
+            secret_use,
+        } => {
+            assert!(secret_use.is_none());
+            (capability.as_str().to_owned(), input)
+        }
+        other => panic!("{words:?}: {other:?}"),
+    }
+}
+
+fn read(words: &[&str]) -> Value {
+    let (capability, input) = proposed(words, false);
+    assert_eq!(capability, "fs.read", "{words:?}");
+    input
+}
+
+fn write(words: &[&str]) -> Value {
+    let (capability, input) = proposed(words, true);
+    assert_eq!(capability, "fs.write", "{words:?}");
+    input
+}
+
+fn usage(words: &[&str], piped: bool) -> String {
+    match propose(words, piped) {
+        CommandRunOutcome::Failed { error } => {
+            assert_eq!(error.code, "usage");
+            error.message
+        }
+        CommandRunOutcome::Rendered { status, stderr, .. } => {
+            assert_eq!(status, 2, "{words:?}");
+            stderr
+        }
+        other => panic!("{words:?}: {other:?}"),
+    }
+}
+
+fn help(words: &[&str]) -> String {
+    match propose(words, false) {
+        CommandRunOutcome::Rendered { status, stdout, .. } => {
+            assert_eq!(status, 0);
+            stdout
+        }
+        other => panic!("{words:?}: {other:?}"),
+    }
+}
+
+#[test]
+fn read_commands_propose_fs_read() {
+    assert_eq!(read(&["ls"]), json!({"command": "ls"}));
+    assert_eq!(
+        read(&["ls", "-l", "scripts"]),
+        json!({"command": "ls", "path": "scripts", "long": true})
+    );
+    assert_eq!(
+        read(&["cat", "pr.diff"]),
+        json!({"command": "cat", "path": "pr.diff"})
+    );
+    assert_eq!(
+        read(&["cat", "pr.diff", "--lines", "120:180"]),
+        json!({"command": "cat", "path": "pr.diff", "slice": {"by": "lines", "from": 120, "to": 180}})
+    );
+    assert_eq!(
+        read(&["cat", "pr.diff", "--lines", "120:"])["slice"],
+        json!({"by": "lines", "from": 120})
+    );
+    assert_eq!(
+        read(&["cat", "pr.diff", "--offset", "10", "--limit", "5"])["slice"],
+        json!({"by": "bytes", "offset": 10, "limit": 5})
+    );
+    assert_eq!(
+        read(&["cat", "pr.diff", "--limit", "5"])["slice"],
+        json!({"by": "bytes", "offset": 0, "limit": 5})
+    );
+    assert_eq!(
+        read(&["stat", "pr.diff"]),
+        json!({"command": "stat", "path": "pr.diff"})
+    );
+    assert_eq!(read(&["du"]), json!({"command": "du"}));
+    assert_eq!(
+        read(&["du", "scripts"]),
+        json!({"command": "du", "path": "scripts"})
+    );
+    assert_eq!(read(&["df"]), json!({"command": "df"}));
+    // A read with stdin piped is still a read.
+    assert_eq!(proposed(&["df"], true).0, "fs.read");
+}
+
+#[test]
+fn write_commands_propose_fs_write() {
+    assert_eq!(
+        write(&["put", "pr.diff"]),
+        json!({"command": "put", "path": "pr.diff"})
+    );
+    assert_eq!(
+        write(&["mkdir", "-p", "a/b"]),
+        json!({"command": "mkdir", "path": "a/b", "parents": true})
+    );
+    assert_eq!(
+        write(&["mkdir", "a"]),
+        json!({"command": "mkdir", "path": "a"})
+    );
+    assert_eq!(
+        write(&["rm", "pr.diff"]),
+        json!({"command": "rm", "path": "pr.diff"})
+    );
+    assert_eq!(
+        write(&["mv", "a", "b"]),
+        json!({"command": "mv", "from": "a", "to": "b"})
+    );
+}
+
+#[test]
+fn usage_errors_name_what_is_wrong() {
+    assert!(usage(&["put", "pr.diff"], false).contains("piped stdin"));
+    assert!(usage(&["cat", "../x"], false).contains("above the workspace root"));
+    assert!(usage(&["mv", "a", "b/../../c"], false).contains("above the workspace root"));
+    for bad in ["0:5", "5", "a:b", "3:0", ":4"] {
+        assert!(
+            usage(&["cat", "f", "--lines", bad], false).contains("A:B"),
+            "{bad}"
+        );
+    }
+    assert!(usage(&["cat", "f", "--lines", "1:2", "--offset", "3"], false).contains("--offset"));
+    assert!(usage(&["chmod", "f"], false).contains("chmod"));
+    assert!(usage(&["rm", "-r", "dir"], false).contains("-r"));
+}
+
+#[test]
+fn help_says_what_each_command_does_and_its_limits() {
+    let top = help(&["--help"]);
+    for word in ["ls", "cat", "stat", "du", "df", "put", "mkdir", "rm", "mv"] {
+        assert!(top.contains(word), "{word}: {top}");
+    }
+    assert!(top.contains("fs.read") && top.contains("fs.write"), "{top}");
+    assert!(top.contains("16 MiB"), "{top}");
+    assert!(help(&["cat", "--help"]).contains("16 MiB"));
+    assert!(help(&["cat", "--help"]).contains("sed -n"));
+    let put = help(&["put", "--help"]);
+    assert!(put.contains("old file is kept"), "{put}");
+    assert!(put.contains("16 MiB"), "{put}");
+    assert!(help(&["rm", "--help"]).contains("empty directory"));
+    assert!(help(&["mv", "--help"]).contains("replaced"));
+    assert!(help(&["du", "--help"]).contains("4,096"));
+    assert!(help(&["df", "--help"]).contains("headroom"));
+    assert!(help(&["ls", "--help"]).contains("-l"));
+    assert!(help(&["mkdir", "--help"]).contains("-p"));
+    assert!(help(&["stat", "--help"]).contains("modification time"));
+}
