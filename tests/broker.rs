@@ -130,6 +130,10 @@ fn usage_errors_name_what_is_wrong() {
     assert!(usage(&["put", "pr.diff"], false).contains("piped stdin"));
     assert!(usage(&["cat", "../x"], false).contains("above the workspace root"));
     assert!(usage(&["mv", "a", "b/../../c"], false).contains("above the workspace root"));
+    assert!(
+        usage(&["mv", "../a", "../b"], false)
+            .contains("'../a' and '../b' climb above the workspace root")
+    );
     for bad in ["0:5", "5", "a:b", "3:0", ":4"] {
         assert!(
             usage(&["cat", "f", "--lines", bad], false).contains("A:B"),

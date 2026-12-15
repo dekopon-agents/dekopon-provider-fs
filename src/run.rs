@@ -4,7 +4,9 @@ use dekopon_provider_sdk::provider::workspace::{EntryKind, EntryStat, Failure, S
 
 use crate::error::{FsError, Op, limit_name};
 use crate::format::{entry_line, time};
-use crate::input::{AboveRoot, ReadInput, Slice, WriteInput, shown, workspace_path};
+use crate::input::{
+    AboveRoot, ReadInput, Slice, WriteInput, names_directory, shown, workspace_path,
+};
 use crate::pool::{CHUNK, Counted, Pool, WRITE_LIMIT};
 
 /// Why a command stopped early: a failure, or a reader that closed stdout.
@@ -26,10 +28,30 @@ fn emit(out: &mut impl Write, bytes: &[u8]) -> Step {
     out.write_all(bytes).map_err(|_closed| Stop::Closed)
 }
 
-fn resolve(op: Op, raw: &str) -> Result<String, FsError> {
-    workspace_path(raw).map_err(|AboveRoot| FsError::AboveRoot {
+/// A path as the host takes it, with the agent's spelling and whether that spelling names a
+/// directory (`dir/`, `dir/.`).
+struct Target<'a> {
+    path: String,
+    raw: &'a str,
+    dir: bool,
+}
+
+/// The target `raw` names, or `raw` itself when it climbs above the root.
+fn target(raw: &str) -> Result<Target<'_>, String> {
+    match workspace_path(raw) {
+        Ok(path) => Ok(Target {
+            path,
+            raw,
+            dir: names_directory(raw),
+        }),
+        Err(AboveRoot) => Err(raw.to_owned()),
+    }
+}
+
+fn resolve(op: Op, raw: &str) -> Result<Target<'_>, FsError> {
+    target(raw).map_err(|raw| FsError::AboveRoot {
         op,
-        path: raw.to_owned(),
+        paths: vec![raw],
     })
 }
 
@@ -77,34 +99,72 @@ pub fn write<P: Pool, R: Read>(
     match input {
         WriteInput::Put { path } => {
             let pool = Counted::new(pool, Op::Put);
-            put(&pool, &resolve(Op::Put, path)?, stdin)
+            let target = resolve(Op::Put, path)?;
+            if target.dir {
+                return Err(FsError::NotAFilePath { path: path.clone() });
+            }
+            put(&pool, &target.path, stdin)
         }
         WriteInput::Mkdir { path, parents } => {
             let pool = Counted::new(pool, Op::Mkdir);
-            mkdir(&pool, &resolve(Op::Mkdir, path)?, *parents)
+            mkdir(&pool, &resolve(Op::Mkdir, path)?.path, *parents)
         }
         WriteInput::Rm { path } => {
             let pool = Counted::new(pool, Op::Rm);
-            let path = resolve(Op::Rm, path)?;
-            pool.call(&path)?;
+            let target = resolve(Op::Rm, path)?;
+            if target.dir {
+                kind_checked(&pool, &target)?;
+            }
+            pool.call(&target.path)?;
             pool.pool
-                .remove(&path)
-                .map_err(|error| pool.failed(&path, error))
+                .remove(&target.path)
+                .map_err(|error| pool.failed(&target.path, error))
         }
         WriteInput::Mv { from, to } => {
             let pool = Counted::new(pool, Op::Mv);
-            mv(&pool, &resolve(Op::Mv, from)?, &resolve(Op::Mv, to)?)
+            // Both operands that climb above the root are named together.
+            match (target(from), target(to)) {
+                (Ok(from), Ok(to)) => mv(&pool, &from, &to),
+                (from, to) => Err(FsError::AboveRoot {
+                    op: Op::Mv,
+                    paths: from.err().into_iter().chain(to.err()).collect(),
+                }),
+            }
         }
     }
 }
 
-fn found<P: Pool>(pool: &Counted<'_, P>, path: &str) -> Result<EntryStat, FsError> {
-    pool.stat(path)?
-        .ok_or_else(|| FsError::workspace(pool.op(), path, Failure::NotFound))
+/// The entry at `target`, refusing a file where the spelling names a directory.
+fn kind_checked<P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &Target<'_>,
+) -> Result<Option<EntryStat>, FsError> {
+    match pool.stat(&target.path)? {
+        Some(EntryStat {
+            kind: EntryKind::File,
+            ..
+        }) if target.dir => Err(FsError::workspace(
+            pool.op(),
+            target.raw,
+            Failure::NotADirectory,
+        )),
+        entry => Ok(entry),
+    }
 }
 
-fn ls<P: Pool>(pool: &Counted<'_, P>, path: &str, long: bool, out: &mut impl Write) -> Step {
-    let entry = found(pool, path)?;
+fn found<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<EntryStat, FsError> {
+    kind_checked(pool, target)?
+        .ok_or_else(|| FsError::workspace(pool.op(), &target.path, Failure::NotFound))
+}
+
+fn ls<P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &Target<'_>,
+    long: bool,
+    out: &mut impl Write,
+) -> Step {
+    let path = target.path.as_str();
+    let entry = found(pool, target)?;
     if matches!(entry.kind, EntryKind::File) {
         return emit(out, entry_line(path, &entry, long).as_bytes());
     }
@@ -121,10 +181,14 @@ fn ls<P: Pool>(pool: &Counted<'_, P>, path: &str, long: bool, out: &mut impl Wri
 
 fn cat<P: Pool>(
     pool: &Counted<'_, P>,
-    path: &str,
+    target: &Target<'_>,
     slice: Option<Slice>,
     out: &mut impl Write,
 ) -> Step {
+    let path = target.path.as_str();
+    if target.dir {
+        kind_checked(pool, target)?;
+    }
     pool.call(path)?;
     let file = pool
         .pool
@@ -185,7 +249,8 @@ fn lines<P: Pool>(
         if left == 0 {
             return Err(FsError::LinesStopped {
                 path: path.to_owned(),
-                line: line - 1,
+                line,
+                at,
             }
             .into());
         }
@@ -216,8 +281,9 @@ fn lines<P: Pool>(
     Ok(())
 }
 
-fn stat<P: Pool>(pool: &Counted<'_, P>, path: &str, out: &mut impl Write) -> Step {
-    let entry = found(pool, path)?;
+fn stat<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Write) -> Step {
+    let path = target.path.as_str();
+    let entry = found(pool, target)?;
     let kind = match entry.kind {
         EntryKind::File => "file",
         EntryKind::Directory => "directory",
@@ -234,8 +300,9 @@ fn stat<P: Pool>(pool: &Counted<'_, P>, path: &str, out: &mut impl Write) -> Ste
     )
 }
 
-fn du<P: Pool>(pool: &Counted<'_, P>, path: &str, out: &mut impl Write) -> Step {
-    let entry = found(pool, path)?;
+fn du<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Write) -> Step {
+    let path = target.path.as_str();
+    let entry = found(pool, target)?;
     let (mut bytes, mut files, mut directories) = (0_u64, 0_u64, 0_u64);
     match entry.kind {
         EntryKind::File => {
@@ -350,6 +417,12 @@ fn put<P: Pool, R: Read>(
         }
         written += read as u64;
     };
+    // An empty read is what lost stdin looks like from here, so it never replaces a file.
+    let failed = failed.or_else(|| {
+        (written == 0).then(|| FsError::EmptyStdin {
+            path: path.to_owned(),
+        })
+    });
     if let Some(error) = failed {
         pool.pool.discard(staged);
         return Err(error);
@@ -411,10 +484,27 @@ fn mkdir<P: Pool>(pool: &Counted<'_, P>, path: &str, parents: bool) -> Result<()
     Ok(())
 }
 
-fn mv<P: Pool>(pool: &Counted<'_, P>, from: &str, to: &str) -> Result<(), FsError> {
-    // As mv(1): a directory at TO receives FROM under its own name.
+fn mv<P: Pool>(pool: &Counted<'_, P>, from: &Target<'_>, to: &Target<'_>) -> Result<(), FsError> {
+    // As mv(1): FROM or TO spelled as a directory (`dir/`) must be one, and a directory at TO
+    // receives FROM under its own name.
+    if from.dir {
+        kind_checked(pool, from)?;
+    }
+    let at_to = kind_checked(pool, to)?;
+    if to.dir && at_to.is_none() {
+        // `mv dir new/` renames a directory; a file can't become one.
+        match pool.stat(&from.path)? {
+            Some(EntryStat {
+                kind: EntryKind::Directory,
+                ..
+            }) => {}
+            Some(_) => return Err(FsError::workspace(Op::Mv, to.raw, Failure::NotFound)),
+            None => return Err(FsError::workspace(Op::Mv, &from.path, Failure::NotFound)),
+        }
+    }
+    let (from, to) = (from.path.as_str(), to.path.as_str());
     let into = matches!(
-        pool.stat(to)?,
+        at_to,
         Some(EntryStat {
             kind: EntryKind::Directory,
             ..

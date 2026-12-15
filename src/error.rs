@@ -19,7 +19,6 @@ pub enum Op {
     Cat,
     Stat,
     Du,
-    Df,
     Put,
     Mkdir,
     Rm,
@@ -33,7 +32,6 @@ impl Op {
             Self::Cat => "cat",
             Self::Stat => "stat",
             Self::Du => "du",
-            Self::Df => "df",
             Self::Put => "put",
             Self::Mkdir => "mkdir",
             Self::Rm => "rm",
@@ -50,18 +48,23 @@ pub enum FsError {
         path: String,
         failure: workspace::Failure,
     },
-    /// The path climbs above the workspace root with `..`.
-    AboveRoot { op: Op, path: String },
+    /// Each of `paths` climbs above the workspace root with `..`.
+    AboveRoot { op: Op, paths: Vec<String> },
+    /// `put` was given a path spelled as a directory (`dir/`, `dir/.`).
+    NotAFilePath { path: String },
     /// A byte range of `cat` that would read past the per-invocation read budget.
     ReadTooLarge { path: String, wanted: u64 },
-    /// `cat --lines` ran out of read budget after printing through `line`.
-    LinesStopped { path: String, line: u64 },
+    /// `cat --lines` ran out of read budget at byte `at`, inside line `line`.
+    LinesStopped { path: String, line: u64, at: u64 },
     /// Piped stdin is longer than one invocation may write.
     StdinTooLarge { path: String },
     /// The command would make more workspace calls than one invocation may.
     TooManyCalls { op: Op, path: String },
     /// `put` with nothing piped.
     NoStdin { path: String },
+    /// `put` read no bytes. The broker can hand lost stdin to the guest as end of input, so an
+    /// empty read never replaces a file.
+    EmptyStdin { path: String },
     /// Reading piped stdin failed.
     Stdin { path: String, error: String },
 }
@@ -119,6 +122,9 @@ fn failure(f: &mut fmt::Formatter<'_>, op: Op, failure: &workspace::Failure) -> 
         }
         F::NotADirectory => "not-a-directory",
         F::IsADirectory => "is-a-directory",
+        F::NotEmpty if op == Op::Mv => {
+            "not-empty: a directory with entries is in the way; fs mv replaces only an empty one"
+        }
         F::NotEmpty => "not-empty: fs rm removes a file or an empty directory",
         F::PermissionDenied => {
             "permission-denied: this grant reads the workspace and does not write it"
@@ -144,21 +150,32 @@ impl fmt::Display for FsError {
                 }
                 Ok(())
             }
-            Self::AboveRoot { op, path } => write!(
+            Self::AboveRoot { op, paths } => {
+                write!(f, "fs {}: ", op.name())?;
+                for (index, path) in paths.iter().enumerate() {
+                    let gap = if index == 0 { "" } else { ", " };
+                    write!(f, "{gap}'{path}'")?;
+                }
+                let (subject, verb) = if paths.len() == 1 {
+                    ("the path", "climbs")
+                } else {
+                    ("the paths", "climb")
+                };
+                write!(f, ": {subject} {verb} above the workspace root")
+            }
+            Self::NotAFilePath { path } => write!(
                 f,
-                "fs {}: '{path}': the path climbs above the workspace root",
-                op.name()
+                "fs put: '{path}': names a directory; fs put saves a file, so name one, as in dir/name; nothing was written"
             ),
             Self::ReadTooLarge { path, wanted } => write!(
                 f,
                 "fs cat: '{}': reading {wanted} bytes would pass the {READ_LIMIT} bytes (16 MiB) one fs cat may read; read it in slices with --offset N --limit {READ_LIMIT}",
                 shown(path)
             ),
-            Self::LinesStopped { path, line } => write!(
+            Self::LinesStopped { path, line, at } => write!(
                 f,
-                "fs cat: '{}': stopped after line {line}, at the {READ_LIMIT} bytes (16 MiB) one fs cat may read; continue with --lines {}:",
+                "fs cat: '{}': stopped at byte {at}, in line {line}, at the {READ_LIMIT} bytes (16 MiB) one fs cat may read; read on from there with --offset {at} --limit N",
                 shown(path),
-                line + 1
             ),
             Self::StdinTooLarge { path } => write!(
                 f,
@@ -175,6 +192,11 @@ impl fmt::Display for FsError {
                 f,
                 "fs put: '{}': nothing is piped; fs put saves stdin, as in `cmd | fs put {}`",
                 shown(path),
+                shown(path)
+            ),
+            Self::EmptyStdin { path } => write!(
+                f,
+                "fs put: '{}': stdin was empty, so nothing was written; fs put never saves an empty file",
                 shown(path)
             ),
             Self::Stdin { path, error } => write!(
@@ -194,12 +216,12 @@ impl Failure for FsError {
                 ..
             } => QUOTA,
             Self::Workspace { .. } => WORKSPACE,
-            Self::AboveRoot { .. } => PATH,
+            Self::AboveRoot { .. } | Self::NotAFilePath { .. } => PATH,
             Self::ReadTooLarge { .. }
             | Self::LinesStopped { .. }
             | Self::StdinTooLarge { .. }
             | Self::TooManyCalls { .. } => LIMIT,
-            Self::NoStdin { .. } | Self::Stdin { .. } => STDIN,
+            Self::NoStdin { .. } | Self::EmptyStdin { .. } | Self::Stdin { .. } => STDIN,
         }
     }
 }

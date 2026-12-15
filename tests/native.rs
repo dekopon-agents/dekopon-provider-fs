@@ -448,9 +448,19 @@ fn cat_refuses_a_range_past_the_read_budget_naming_the_slice_to_use() {
             .len(),
         5
     );
-    // --lines reads until the budget, then names the line to continue from.
+    // --lines reads until the budget, then names the byte to read on from, which a fresh
+    // invocation reaches without reading the first 16 MiB again.
     let error = run(&pool, cat("huge.bin", lines(1, None))).unwrap_err();
-    assert!(error.to_string().contains("--lines 1:"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "fs cat: 'huge.bin': stopped at byte {READ_LIMIT}, in line 1, at the {READ_LIMIT} bytes (16 MiB) one fs cat may read; read on from there with --offset {READ_LIMIT} --limit N"
+        )
+    );
+    assert_eq!(
+        run(&pool, cat("huge.bin", bytes(READ_LIMIT, Some(10)))).unwrap(),
+        b"a"
+    );
 }
 
 #[test]
@@ -493,11 +503,129 @@ fn put_saves_stdin_and_cat_reads_it_back() {
     put(&pool, "scripts/data.bin", &data).unwrap();
     assert_eq!(pool.file("scripts/data.bin").unwrap(), data);
     assert_eq!(run(&pool, cat("scripts/data.bin", None)).unwrap(), data);
-    // Replacing, and an empty stdin, both write what was piped.
     put(&pool, "notes.md", b"new\n").unwrap();
     assert_eq!(text(&pool, cat("notes.md", None)), "new\n");
-    put(&pool, "notes.md", b"").unwrap();
-    assert_eq!(pool.file("notes.md").unwrap(), b"");
+}
+
+/// A reader that fails, as stdin lost on the way in can.
+struct Broken;
+
+impl std::io::Read for Broken {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ))
+    }
+}
+
+#[test]
+fn put_never_replaces_a_file_with_empty_or_failed_stdin() {
+    let pool = Tree::fixture();
+    // The broker can hand lost stdin to the guest as end of input, so empty is refused.
+    let empty = put(&pool, "notes.md", b"").unwrap_err();
+    assert_eq!(empty.code().as_str(), "stdin");
+    assert_eq!(empty.code().status().get(), 1);
+    assert_eq!(
+        empty.to_string(),
+        "fs put: 'notes.md': stdin was empty, so nothing was written; fs put never saves an empty file"
+    );
+    assert_eq!(pool.file("notes.md").unwrap(), b"one\ntwo\nthree");
+    put(&pool, "fresh.txt", b"").unwrap_err();
+    assert!(pool.node("fresh.txt").is_none());
+    let broken = write(
+        &pool,
+        &WriteInput::Put {
+            path: "notes.md".into(),
+        },
+        Some(Broken),
+    )
+    .unwrap_err();
+    assert_eq!(broken.code().as_str(), "stdin");
+    assert_eq!(
+        broken.to_string(),
+        "fs put: 'notes.md': reading stdin failed: connection reset; nothing was written"
+    );
+    assert_eq!(pool.file("notes.md").unwrap(), b"one\ntwo\nthree");
+}
+
+#[test]
+fn a_path_spelled_as_a_directory_must_be_one() {
+    let pool = Tree::fixture();
+    put(&pool, "draft", b"draft\n").unwrap();
+    put(&pool, "archive", b"archive\n").unwrap();
+    let mv = |from: &str, to: &str| {
+        changed(
+            &pool,
+            WriteInput::Mv {
+                from: from.into(),
+                to: to.into(),
+            },
+        )
+    };
+    let rm = |path: &str| changed(&pool, WriteInput::Rm { path: path.into() });
+    // A file named with a trailing / or /. is refused before anything changes.
+    for (result, said) in [
+        (
+            mv("draft", "archive/"),
+            "fs mv: 'archive/': not-a-directory",
+        ),
+        (
+            mv("draft", "archive/."),
+            "fs mv: 'archive/.': not-a-directory",
+        ),
+        (mv("draft/", "archive"), "fs mv: 'draft/': not-a-directory"),
+        (
+            mv("draft", "absent/"),
+            "fs mv: 'absent/': not-found: no such file or directory",
+        ),
+        (rm("archive/"), "fs rm: 'archive/': not-a-directory"),
+        (rm("archive/."), "fs rm: 'archive/.': not-a-directory"),
+        (
+            put(&pool, "archive/", b"x"),
+            "fs put: 'archive/': names a directory; fs put saves a file, so name one, as in dir/name; nothing was written",
+        ),
+        (
+            put(&pool, "scripts/.", b"x"),
+            "fs put: 'scripts/.': names a directory; fs put saves a file, so name one, as in dir/name; nothing was written",
+        ),
+    ] {
+        assert_eq!(result.unwrap_err().to_string(), said);
+    }
+    assert_eq!(pool.file("draft").unwrap(), b"draft\n");
+    assert_eq!(pool.file("archive").unwrap(), b"archive\n");
+    assert!(pool.node("absent").is_none());
+    let read = |input| run(&pool, input).unwrap_err().to_string();
+    assert_eq!(
+        read(cat("archive/", None)),
+        "fs cat: 'archive/': not-a-directory"
+    );
+    assert_eq!(
+        read(ReadInput::Stat {
+            path: "archive/".into()
+        }),
+        "fs stat: 'archive/': not-a-directory"
+    );
+    assert_eq!(
+        read(ReadInput::Ls {
+            path: Some("archive/.".into()),
+            long: false
+        }),
+        "fs ls: 'archive/.': not-a-directory"
+    );
+    // Without the slash a file is still replaced, and with it a directory still answers.
+    mv("draft", "archive").unwrap();
+    assert_eq!(pool.file("archive").unwrap(), b"draft\n");
+    mv("archive", "scripts/").unwrap();
+    assert_eq!(pool.file("scripts/archive").unwrap(), b"draft\n");
+    mv("scripts/lib/", "lib/").unwrap();
+    assert_eq!(pool.file("lib/a.py").unwrap(), b"a = 1\n");
+    assert_eq!(
+        read(cat("scripts/", None)),
+        "fs cat: 'scripts': is-a-directory"
+    );
+    rm("scripts/empty/").unwrap();
+    assert!(pool.node("scripts/empty").is_none());
 }
 
 #[test]
@@ -590,6 +718,39 @@ fn mv_replaces_an_existing_file_and_moves_into_a_directory() {
     assert_eq!(
         missing.to_string(),
         "fs mv: 'nope': not-found: no such file or directory"
+    );
+    let above = changed(
+        &pool,
+        WriteInput::Mv {
+            from: "../a".into(),
+            to: "../b".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        above.to_string(),
+        "fs mv: '../a', '../b': the paths climb above the workspace root"
+    );
+    changed(
+        &pool,
+        WriteInput::Mkdir {
+            path: "dest/lib".into(),
+            parents: true,
+        },
+    )
+    .unwrap();
+    put(&pool, "dest/lib/kept.py", b"kept\n").unwrap();
+    let occupied = changed(
+        &pool,
+        WriteInput::Mv {
+            from: "lib".into(),
+            to: "dest".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        occupied.to_string(),
+        "fs mv: 'dest/lib': not-empty: a directory with entries is in the way; fs mv replaces only an empty one"
     );
 }
 

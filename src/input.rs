@@ -323,6 +323,13 @@ pub fn workspace_path(raw: &str) -> Result<String, AboveRoot> {
     Ok(parts.join("/"))
 }
 
+/// Whether `raw` names a directory by its spelling, as POSIX reads a path that ends in `/`, `/.`
+/// or `/..`: whatever is there must be a directory.
+#[must_use]
+pub fn names_directory(raw: &str) -> bool {
+    raw.ends_with('/') || matches!(raw.rsplit('/').next(), Some("." | ".."))
+}
+
 /// How a workspace path is shown: the root as `/`, everything else relative.
 #[must_use]
 pub fn shown(path: &str) -> &str {

@@ -46,7 +46,7 @@ The typed inputs are one closed object per capability, `command` naming the comm
 
 ## Commands
 
-Paths are relative to the workspace root. A leading `/` names the root, `.` and `..` resolve within the path, and a path that climbs above the root is refused.
+Paths are relative to the workspace root. A leading `/` names the root, `.` and `..` resolve within the path, and a path that climbs above the root is refused. A path ending in `/`, `/.` or `/..` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
 - **`fs ls [-l] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
@@ -54,7 +54,7 @@ Paths are relative to the workspace root. A leading `/` names the root, `.` and 
 - **`fs stat PATH`** prints path, kind, size and modification time.
 - **`fs du [PATH]`** totals bytes, files and directories under a path, the path itself not counted.
 - **`fs df`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom.
-- **`cmd | fs put PATH`** saves piped stdin to PATH, replacing any file there. Its directory must exist.
+- **`cmd | fs put PATH`** saves piped stdin to PATH, replacing any file there. Its directory must exist. Empty stdin is refused and writes nothing (see below).
 - **`fs mkdir [-p] PATH`** makes a directory. `-p` makes missing parents and accepts a directory that exists.
 - **`fs rm PATH`** removes a file or an empty directory. A directory with entries is refused.
 - **`fs mv FROM TO`** moves an entry. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.
@@ -63,7 +63,9 @@ Paths are relative to the workspace root. A leading `/` names the root, `.` and 
 
 ### How `put` writes
 
-`put` streams stdin into a staged file in 256 KiB writes and `commit`s it; it never `publish`es. A committed write replaces the path only when the invocation succeeds. A pipeline's stages finish in order, and the broker holds a committed write at the end of a pipeline until every earlier stage has succeeded. So `make_report | fs put report.md` keeps the old `report.md` when `make_report` fails. A refused write, a stdin past the limit or a failed read discards the staged bytes, and the old file is kept.
+`put` streams stdin into a staged file in 256 KiB writes and `commit`s it; it never `publish`es. A committed write replaces the path only when the invocation succeeds. A pipeline's stages finish in order, and the broker holds a committed write at the end of a pipeline until every earlier stage has succeeded. So `make_report | fs put report.md` keeps the old `report.md` when `make_report` fails. A refused write, a stdin past the limit, a failed read or an empty stdin discards the staged bytes, and the old file is kept.
+
+`put` never saves an empty file. The 0.122.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. Stdin lost partway through can't be told apart from a short one, so a check that matters can follow a put with `fs stat`.
 
 `rm`, `mv` and `mkdir` take effect at once, as the workspace defines them.
 
@@ -73,7 +75,7 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 
 | Limit | Value | When crossed |
 |---|---|---|
-| Bytes `cat` reads (`maxReadBytesPerInvocation`) | 16 MiB | A byte range past it is refused before reading; `--lines` stops there and names the line to continue from |
+| Bytes `cat` reads (`maxReadBytesPerInvocation`) | 16 MiB | A byte range past it is refused before reading; `--lines` stops there and names the byte offset to read on from with `--offset` |
 | Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB | Refused; nothing is written |
 | Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
 | One read or write call | 256 KiB | `cat` never holds more than one slice |
@@ -99,7 +101,8 @@ Every error names the path and the workspace's failure (`not-found`, `already-ex
 | 1 | `quota-exceeded` | A write would cross a pool quota |
 | 1 | `limit` | One of the per-invocation limits above |
 | 1 | `path` | A typed input whose path climbs above the root |
-| 1 | `stdin` | `put` with nothing piped, or stdin that failed to read |
+| 1 | `path` | `put` of a path spelled as a directory (`dir/`) |
+| 1 | `stdin` | `put` with nothing piped, stdin that failed to read, or empty stdin |
 | 2 | `usage` | A command line the provider does not take |
 | 2 | `invalid-input` | A typed input the provider does not take, such as `long` on `cat` |
 | 141 | | The reader of stdout went away |
@@ -115,6 +118,6 @@ DEKOPON_BROKERD=path/to/dekopon-brokerd python3 tests/verify_broker.py
 - `tests/native.rs` runs every command over an in-memory pool behind the `Pool` trait.
 - `tests/authority.rs` checks the manifest and the grant split, using the testkit's workspace host and the built component.
 - `tests/broker.rs` checks how command lines become proposals.
-- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.122.0). It checks persistence across invocations and a broker restart, held commits settled with `commit` and `discard`, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, and a grant of `fs.read` alone. CI does not run it.
+- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.122.0). It checks persistence across invocations and a broker restart, held commits settled with `commit` and `discard`, 40 plain and 40 held overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, and a grant of `fs.read` alone. CI does not run it.
 
 Licensed under either of Apache-2.0 or MIT, at your option.

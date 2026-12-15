@@ -5,7 +5,14 @@ Runs the built component in a real broker with a real workspace pool and checks,
 side of the socket: a put read back in a fresh invocation and after a broker restart; a held put
 settled with discard and with commit; a file past one 256 KiB host read round-tripping byte for
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
-conversations that don't see each other's files; and a grant of fs.read alone refusing fs put.
+conversations that don't see each other's files; and a grant of fs.read alone refusing every write
+command.
+
+The 0.122.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
+refuses an empty read, so that loss is an error the agent sees and never an emptied file. Each
+overwrite below is checked to either land or keep the old bytes, never to empty the file; a put
+refused for empty stdin is sent again, as an agent would, and the retries are counted and printed.
+Stdin is written as soon as the request is sent, with no delay.
 """
 import array
 import json
@@ -205,9 +212,9 @@ class Broker:
             if feeder:
                 feeder.start()
             response = read_frame(connection)
-            if hold:
+            # A put that fails (lost stdin) is not held; it answers at once.
+            if hold and outcome_of(response)["type"] == "held":
                 held = response
-                assert outcome_of(held)["type"] == "held", held
                 write_frame(connection, {"apiVersion": API, "request": {"operation": "settle", "write": hold}})
                 response = read_frame(connection)
         if feeder:
@@ -248,6 +255,45 @@ def same(got, want):
     assert got == want, f"got {len(got)} bytes {got[:120]!r}, wanted {len(want)} bytes {want[:120]!r}"
 
 
+EMPTY = "stdin was empty, so nothing was written"
+RETRIES = {"count": 0}
+
+
+def put(broker, path, data, attempts=20, **kwargs):
+    """`fs put path`, sent again while the broker loses stdin and fs put refuses the empty read."""
+    for _ in range(attempts):
+        stdout, response, _ = broker.run(["put", path], data, **kwargs)
+        result = invoked(response, "fs.write")
+        if status_of(result) == 0:
+            same(stdout, b"")
+            return
+        assert EMPTY in message_of(result), (path, response)
+        RETRIES["count"] += 1
+    raise AssertionError(f"fs put {path}: stdin lost {attempts} times in a row")
+
+
+def overwrites(broker, path, rounds, hold=None):
+    """Overwrites `path` `rounds` times. Each lands, or is refused for lost stdin and keeps the old
+    bytes; none leaves the file empty. Returns how many landed and how many were refused."""
+    landed = lost = 0
+    current = ok(broker, ["cat", path])
+    assert current, path
+    for round_ in range(rounds):
+        new = f"round {round_} of {path}, {hold or 'plain'}\n".encode()
+        _, response, held = broker.run(["put", path], new, hold=hold)
+        result = invoked(response, "fs.write")
+        if status_of(result) == 0:
+            landed += 1
+            if hold:
+                assert held and outcome_of(held)["type"] == "held", held
+            current = new
+        else:
+            assert EMPTY in message_of(result), response
+            lost += 1
+        same(ok(broker, ["cat", path]), current)
+    return landed, lost
+
+
 def refused(broker, argv, stdin=None, **kwargs):
     stdout, response, _ = broker.run(argv, stdin, **kwargs)
     capability = "fs.write" if argv[0] in ("put", "mkdir", "rm", "mv") else "fs.read"
@@ -276,12 +322,12 @@ def main():
         report = "# Report\n\nline two\n".encode()
         big = os.urandom(MIB + 64 * KIB + 123)
         with Broker(home) as broker:
-            same(ok(broker, ["put", "report.md"], stdin=report), b"")
+            put(broker, "report.md", report)
             same(ok(broker, ["cat", "report.md"]), report)
             same(ok(broker, ["cat", "report.md", "--lines", "3:3"]), b"line two\n")
             print("put, then cat in a fresh invocation: same bytes")
 
-            ok(broker, ["put", "big.bin"], stdin=big)
+            put(broker, "big.bin", big)
             same(ok(broker, ["cat", "big.bin"]), big)
             same(ok(broker, ["cat", "big.bin", "--offset", str(300 * KIB), "--limit", str(70 * KIB)]),
                  big[300 * KIB:370 * KIB])
@@ -289,17 +335,27 @@ def main():
             assert f"size: {len(big)}\n" in stat, stat
             print(f"a {len(big)}-byte file (past 64 KiB and one 256 KiB host read) round-trips byte for byte")
 
-            _, response, held = broker.run(["put", "report.md"], stdin=b"draft that failed\n", hold="discard")
+            for _ in range(20):
+                _, response, held = broker.run(["put", "report.md"], stdin=b"draft that failed\n", hold="discard")
+                if held:
+                    break
+                assert EMPTY in message_of(invoked(response, "fs.write")), response
+                RETRIES["count"] += 1
             print(f"held put: {outcome_of(held)['type']} -> settle discard -> {outcome_of(response)['type']}")
             same(ok(broker, ["cat", "report.md"]), report)
             print("  discard kept the old file")
-            _, response, held = broker.run(["put", "report.md"], stdin=b"final\n", hold="commit")
-            assert status_of(invoked(response, "fs.write")) == 0, response
+            put(broker, "report.md", b"final\n", hold="commit")
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             print("  commit replaced it")
 
+            for hold in (None, "commit"):
+                landed, lost = overwrites(broker, "report.md", 40, hold=hold)
+                print(f"40 {'held-commit' if hold else 'plain'} overwrites, stdin written at once: "
+                      f"{landed} landed, {lost} refused for lost stdin and kept the old file, none emptied it")
+            put(broker, "report.md", b"final\n")
+
             ok(broker, ["mkdir", "-p", "scripts/lib"])
-            ok(broker, ["put", "scripts/stats.py"], stdin=b"print(sum(range(10)))\n")
+            put(broker, "scripts/stats.py", b"print(sum(range(10)))\n")
             listing = ok(broker, ["ls", "-l", "scripts"]).decode()
             assert listing.startswith("d            0 ") and listing.rstrip().endswith("stats.py"), listing
             _, result = refused(broker, ["rm", "scripts"])
@@ -317,20 +373,25 @@ def main():
             same(ok(broker, ["ls"], conversation="c0456def"), b"")
             _, result = refused(broker, ["cat", "report.md"], conversation="c0456def")
             assert "not-found" in message_of(result), result
-            ok(broker, ["put", "report.md"], stdin=b"other conversation\n", conversation="c0456def")
+            put(broker, "report.md", b"other conversation\n", conversation="c0456def")
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             same(ok(broker, ["cat", "report.md"], conversation="c0456def"), b"other conversation\n")
             print("a second conversation sees none of the first one's files, and they keep their own")
 
         cap = 2 * MIB
         with Broker(home, fs={"perPool": {"maxBytes": cap, "maxFileBytes": cap}}) as broker:
-            _, result = refused(broker, ["put", "more.bin"], stdin=os.urandom(MIB))
-            message = message_of(result).strip()
+            more = os.urandom(MIB)
+            for _ in range(20):
+                _, result = refused(broker, ["put", "more.bin"], stdin=more)
+                message = message_of(result).strip()
+                if EMPTY not in message:
+                    break
+                RETRIES["count"] += 1
             print(f"quota: exit {status_of(result)}: {message}")
             assert "pool-bytes" in message and "'more.bin'" in message and f"cap {cap}" in message, result
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             same(ok(broker, ["cat", "big.bin"]), big)
-            ok(broker, ["put", "small.txt"], stdin=b"fits\n")
+            put(broker, "small.txt", b"fits\n")
             same(ok(broker, ["cat", "small.txt"]), b"fits\n")
             print("  reads still answer, and a write that fits still lands")
             print("  " + ok(broker, ["df"]).decode().rstrip().replace("\n", "\n  "))
@@ -341,9 +402,11 @@ def main():
                                 (["mv", "report.md", "r.md"], None)]:
                 stdout, response, _ = broker.run(argv, stdin)
                 outcome = outcome_of(response)
-                assert stdout == b"" and outcome["type"] != "invoked", response
+                assert stdout == b"" and outcome["type"] == "notGranted", response
+                print(f"a grant of fs.read alone: fs {' '.join(argv)}: {outcome['type']}")
             same(ok(broker, ["cat", "report.md"]), b"final\n")
-            print(f"a grant of fs.read alone refuses put, mkdir, rm and mv: {outcome['type']}")
+            print("  and report.md is unchanged")
+        print(f"puts sent again after the broker lost their stdin: {RETRIES['count']}")
     finally:
         temporary.cleanup()
 

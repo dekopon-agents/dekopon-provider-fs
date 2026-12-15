@@ -31,7 +31,7 @@ pub(crate) fn time(ms: u64) -> String {
     )
 }
 
-// Howard Hinnant's days-to-civil, for days on or after 1970-01-01.
+// The standard days-to-civil conversion, for days on or after 1970-01-01.
 const fn civil(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;

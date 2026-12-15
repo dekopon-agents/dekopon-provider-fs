@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
-use crate::input::{ReadInput, Slice, WriteInput, workspace_path};
+use crate::input::{AboveRoot, ReadInput, Slice, WriteInput, workspace_path};
 use crate::{FsProvider, Read, Write};
 
 const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root; .. never climbs above it.";
@@ -68,7 +68,7 @@ enum Command {
     Df,
     /// Save piped stdin to a file
     #[command(
-        long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one only when the whole pipeline succeeds: if an earlier command fails, the old file is kept. Its directory must exist (fs mkdir -p). One fs put writes at most 16 MiB; a quota refusal writes nothing and names the limit.",
+        long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one only when the whole pipeline succeeds: if an earlier command fails, the old file is kept. Its directory must exist (fs mkdir -p). Empty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB; a quota refusal writes nothing and names the limit.",
         after_help = PATHS
     )]
     Put { path: String },
@@ -82,13 +82,13 @@ enum Command {
     },
     /// Remove a file or an empty directory
     #[command(
-        long_about = "Remove a file or an empty directory, at once. A directory with entries is refused: remove them first.",
+        long_about = "Remove a file or an empty directory, at once. A directory with entries is refused: remove them first. A PATH ending in / must be a directory.",
         after_help = PATHS
     )]
     Rm { path: String },
     /// Move or rename an entry
     #[command(
-        long_about = "Move FROM to TO, at once. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.",
+        long_about = "Move FROM to TO, at once. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced. A FROM or TO ending in / must be a directory, so a file there is never replaced.",
         after_help = PATHS
     )]
     Mv { from: String, to: String },
@@ -113,7 +113,7 @@ fn lines(text: &str) -> Result<(u64, Option<u64>), String> {
 fn checked(path: String) -> Result<String, Usage> {
     match workspace_path(&path) {
         Ok(_) => Ok(path),
-        Err(_) => Err(Usage::new(format!(
+        Err(AboveRoot) => Err(Usage::new(format!(
             "fs: '{path}' climbs above the workspace root"
         ))),
     }
@@ -163,9 +163,23 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         Command::Rm { path } => write(WriteInput::Rm {
             path: checked(path)?,
         }),
-        Command::Mv { from, to } => write(WriteInput::Mv {
-            from: checked(from)?,
-            to: checked(to)?,
-        }),
+        Command::Mv { from, to } => {
+            // Both operands that climb above the root are named together.
+            let above: Vec<String> = [&from, &to]
+                .into_iter()
+                .filter(|path| workspace_path(path).is_err())
+                .map(|path| format!("'{path}'"))
+                .collect();
+            match above.as_slice() {
+                [] => write(WriteInput::Mv { from, to }),
+                [one] => Err(Usage::new(format!(
+                    "fs: {one} climbs above the workspace root"
+                ))),
+                both => Err(Usage::new(format!(
+                    "fs: {} climb above the workspace root",
+                    both.join(" and ")
+                ))),
+            }
+        }
     }
 }

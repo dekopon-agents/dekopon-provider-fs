@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use dekopon_broker_host::{BrokerHostError, StorageRejection};
-use dekopon_fs_provider::{FsProvider, Read, Write};
+use dekopon_fs_provider::{FsProvider, Read, ReadInput, Write, WriteInput};
 use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use dekopon_provider_sdk_testkit::{
@@ -123,6 +123,18 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
         None,
     );
     assert_eq!(mixed.status, 2, "{}", mixed.stderr);
+    // The host shortens the refusal to "invalid value"; the input type names every conflict.
+    let write = serde_json::from_value::<WriteInput>(
+        json!({"command": "mv", "path": "a", "parents": true, "to": "b"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        write.to_string(),
+        "mv does not take parents; mv does not take path; mv needs from"
+    );
+    let read =
+        serde_json::from_value::<ReadInput>(json!({"command": "cat", "long": true})).unwrap_err();
+    assert_eq!(read.to_string(), "cat does not take long; cat needs path");
 }
 
 #[test]
