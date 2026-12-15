@@ -1,0 +1,50 @@
+[workspace]
+
+[package]
+name = "dekopon-fs-provider"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT OR Apache-2.0"
+description = "fs commands over a Dekopon conversation's workspace: ls, cat, stat, du, df, put, mkdir, rm, mv"
+repository = "https://github.com/dekopon-agents/dekopon-provider-fs"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `clap` is the SDK's argv layer for the `fs` command word: help, version, and usage errors are
+# rendered by the guest.
+dekopon-provider-sdk = "=0.122.0"
+clap = { version = "=4.6.6", features = ["derive"] }
+schemars = "=1.2.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "=1.0.157"
+dekopon-provider-sdk-testkit = "=0.122.0"
+dekopon-broker-host = "=0.122.0"
+
+[lints.rust]
+# `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this
+# crate, so `src/lib.rs` allows it on exactly the generated module. No handwritten `unsafe`.
+unsafe_code = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+panic = "abort"
+strip = "symbols"

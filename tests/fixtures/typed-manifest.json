@@ -1,0 +1,176 @@
+{
+  "apiVersion": "dekopon.dev/provider/v1alpha1",
+  "id": "fs",
+  "description": "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, mkdir, rm and mv change it",
+  "capabilities": [
+    {
+      "id": "fs.read",
+      "description": "List, print, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call",
+      "effect": "read-only",
+      "risk": "Low",
+      "inputSchema": {
+        "additionalProperties": false,
+        "description": "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written.",
+        "properties": {
+          "command": {
+            "description": "The read commands.",
+            "enum": [
+              "ls",
+              "cat",
+              "stat",
+              "du",
+              "df"
+            ],
+            "type": "string"
+          },
+          "long": {
+            "description": "ls only: show kind, size and modification time.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by df.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slice": {
+            "anyOf": [
+              {
+                "description": "The part of a file `cat` prints.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "Bytes from `offset`, at most `limit` of them; to the end of the file when `limit` is absent.",
+                    "properties": {
+                      "by": {
+                        "const": "bytes",
+                        "type": "string"
+                      },
+                      "limit": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "offset": {
+                        "default": 0,
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "by"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Lines `from` to `to`, counted from 1 as `sed -n 'FROM,TOp'` counts them; to the end of the\nfile when `to` is absent. A `to` before `from` prints line `from` alone, as sed does.",
+                    "properties": {
+                      "by": {
+                        "const": "lines",
+                        "type": "string"
+                      },
+                      "from": {
+                        "format": "uint64",
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "to": {
+                        "format": "uint64",
+                        "minimum": 1,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "by",
+                      "from"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "cat only: the bytes or lines to print; the whole file when absent."
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "id": "fs.write",
+      "description": "Save piped stdin to a file, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved file replaces the old one only when the invocation succeeds",
+      "effect": "local-write",
+      "risk": "Low",
+      "inputSchema": {
+        "additionalProperties": false,
+        "description": "Change the conversation's workspace: put saves piped stdin to a file, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry.",
+        "properties": {
+          "command": {
+            "description": "The write commands.",
+            "enum": [
+              "put",
+              "mkdir",
+              "rm",
+              "mv"
+            ],
+            "type": "string"
+          },
+          "from": {
+            "description": "mv only: the entry to move.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parents": {
+            "description": "mkdir only: make missing parents too, and accept a directory that exists.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "put, mkdir and rm: the entry.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "description": "mv only: where it goes; into it when it is a directory.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "commandWords": [
+    "fs"
+  ]
+}
