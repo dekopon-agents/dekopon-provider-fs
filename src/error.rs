@@ -48,8 +48,8 @@ pub enum FsError {
         path: String,
         failure: workspace::Failure,
     },
-    /// Each of `paths` climbs above the workspace root with `..`.
-    AboveRoot { op: Op, paths: Vec<String> },
+    /// Each of `paths` has a `..` component, which `fs` refuses.
+    DotDot { op: Op, paths: Vec<String> },
     /// `put` was given a path spelled as a directory (`dir/`, `dir/.`).
     NotAFilePath { path: String },
     /// A byte range of `cat` that would read past the per-invocation read budget.
@@ -150,18 +150,18 @@ impl fmt::Display for FsError {
                 }
                 Ok(())
             }
-            Self::AboveRoot { op, paths } => {
+            Self::DotDot { op, paths } => {
                 write!(f, "fs {}: ", op.name())?;
                 for (index, path) in paths.iter().enumerate() {
                     let gap = if index == 0 { "" } else { ", " };
                     write!(f, "{gap}'{path}'")?;
                 }
                 let (subject, verb) = if paths.len() == 1 {
-                    ("the path", "climbs")
+                    ("the path", "has")
                 } else {
-                    ("the paths", "climb")
+                    ("the paths", "have")
                 };
-                write!(f, ": {subject} {verb} above the workspace root")
+                write!(f, ": {subject} {verb} a .. component, which fs refuses")
             }
             Self::NotAFilePath { path } => write!(
                 f,
@@ -216,7 +216,7 @@ impl Failure for FsError {
                 ..
             } => QUOTA,
             Self::Workspace { .. } => WORKSPACE,
-            Self::AboveRoot { .. } | Self::NotAFilePath { .. } => PATH,
+            Self::DotDot { .. } | Self::NotAFilePath { .. } => PATH,
             Self::ReadTooLarge { .. }
             | Self::LinesStopped { .. }
             | Self::StdinTooLarge { .. }

@@ -128,11 +128,11 @@ fn write_commands_propose_fs_write() {
 #[test]
 fn usage_errors_name_what_is_wrong() {
     assert!(usage(&["put", "pr.diff"], false).contains("piped stdin"));
-    assert!(usage(&["cat", "../x"], false).contains("above the workspace root"));
-    assert!(usage(&["mv", "a", "b/../../c"], false).contains("above the workspace root"));
+    assert!(usage(&["cat", "../x"], false).contains("'../x' has a .. component"));
+    assert!(usage(&["mv", "a", "b/../../c"], false).contains("'b/../../c' has a .. component"));
     assert!(
         usage(&["mv", "../a", "../b"], false)
-            .contains("'../a' and '../b' climb above the workspace root")
+            .contains("'../a' and '../b' have a .. component, which fs refuses")
     );
     for bad in ["0:5", "5", "a:b", "3:0", ":4"] {
         assert!(
@@ -165,4 +165,32 @@ fn help_says_what_each_command_does_and_its_limits() {
     assert!(help(&["ls", "--help"]).contains("-l"));
     assert!(help(&["mkdir", "--help"]).contains("-p"));
     assert!(help(&["stat", "--help"]).contains("modification time"));
+}
+
+#[test]
+fn a_dot_dot_component_anywhere_is_a_usage_error_naming_the_path() {
+    for (words, piped, path) in [
+        (&["mv", "folder/a", "archive/.."][..], false, "archive/.."),
+        (&["mv", "archive/../d", "e"], false, "archive/../d"),
+        (&["rm", "archive/../b"], false, "archive/../b"),
+        (&["put", "archive/../c"], true, "archive/../c"),
+        (&["cat", "./notes/../notes/x"], false, "./notes/../notes/x"),
+        (&["ls", ".."], false, ".."),
+    ] {
+        let said = usage(words, piped);
+        assert!(
+            said.contains(&format!("'{path}' has a .. component")),
+            "{words:?}: {said}"
+        );
+    }
+    // `.`, a leading `./` and a trailing `/` or `/.` are still taken as typed.
+    assert_eq!(
+        read(&["cat", "./notes/./x"]),
+        json!({"command": "cat", "path": "./notes/./x"})
+    );
+    assert_eq!(
+        write(&["mv", "./a", "archive/."]),
+        json!({"command": "mv", "from": "./a", "to": "archive/."})
+    );
+    assert_eq!(read(&["ls", "."]), json!({"command": "ls", "path": "."}));
 }

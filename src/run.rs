@@ -4,9 +4,7 @@ use dekopon_provider_sdk::provider::workspace::{EntryKind, EntryStat, Failure, S
 
 use crate::error::{FsError, Op, limit_name};
 use crate::format::{entry_line, time};
-use crate::input::{
-    AboveRoot, ReadInput, Slice, WriteInput, names_directory, shown, workspace_path,
-};
+use crate::input::{DotDot, ReadInput, Slice, WriteInput, names_directory, shown, workspace_path};
 use crate::pool::{CHUNK, Counted, Pool, WRITE_LIMIT};
 
 /// Why a command stopped early: a failure, or a reader that closed stdout.
@@ -36,7 +34,7 @@ struct Target<'a> {
     dir: bool,
 }
 
-/// The target `raw` names, or `raw` itself when it climbs above the root.
+/// The target `raw` names, or `raw` itself when it has a `..` component.
 fn target(raw: &str) -> Result<Target<'_>, String> {
     match workspace_path(raw) {
         Ok(path) => Ok(Target {
@@ -44,12 +42,12 @@ fn target(raw: &str) -> Result<Target<'_>, String> {
             raw,
             dir: names_directory(raw),
         }),
-        Err(AboveRoot) => Err(raw.to_owned()),
+        Err(DotDot) => Err(raw.to_owned()),
     }
 }
 
 fn resolve(op: Op, raw: &str) -> Result<Target<'_>, FsError> {
-    target(raw).map_err(|raw| FsError::AboveRoot {
+    target(raw).map_err(|raw| FsError::DotDot {
         op,
         paths: vec![raw],
     })
@@ -122,10 +120,10 @@ pub fn write<P: Pool, R: Read>(
         }
         WriteInput::Mv { from, to } => {
             let pool = Counted::new(pool, Op::Mv);
-            // Both operands that climb above the root are named together.
+            // Both operands with a `..` component are named together.
             match (target(from), target(to)) {
                 (Ok(from), Ok(to)) => mv(&pool, &from, &to),
-                (from, to) => Err(FsError::AboveRoot {
+                (from, to) => Err(FsError::DotDot {
                     op: Op::Mv,
                     paths: from.err().into_iter().chain(to.err()).collect(),
                 }),

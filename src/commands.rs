@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
-use crate::input::{AboveRoot, ReadInput, Slice, WriteInput, workspace_path};
+use crate::input::{DotDot, ReadInput, Slice, WriteInput, workspace_path};
 use crate::{FsProvider, Read, Write};
 
-const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root; .. never climbs above it.";
+const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root, and a path with a .. component is refused.";
 
 #[derive(Parser)]
 #[command(
@@ -113,8 +113,8 @@ fn lines(text: &str) -> Result<(u64, Option<u64>), String> {
 fn checked(path: String) -> Result<String, Usage> {
     match workspace_path(&path) {
         Ok(_) => Ok(path),
-        Err(AboveRoot) => Err(Usage::new(format!(
-            "fs: '{path}' climbs above the workspace root"
+        Err(DotDot) => Err(Usage::new(format!(
+            "fs: '{path}' has a .. component, which fs refuses"
         ))),
     }
 }
@@ -164,19 +164,19 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             path: checked(path)?,
         }),
         Command::Mv { from, to } => {
-            // Both operands that climb above the root are named together.
-            let above: Vec<String> = [&from, &to]
+            // Both operands with a `..` component are named together.
+            let refused: Vec<String> = [&from, &to]
                 .into_iter()
                 .filter(|path| workspace_path(path).is_err())
                 .map(|path| format!("'{path}'"))
                 .collect();
-            match above.as_slice() {
+            match refused.as_slice() {
                 [] => write(WriteInput::Mv { from, to }),
                 [one] => Err(Usage::new(format!(
-                    "fs: {one} climbs above the workspace root"
+                    "fs: {one} has a .. component, which fs refuses"
                 ))),
                 both => Err(Usage::new(format!(
-                    "fs: {} climb above the workspace root",
+                    "fs: {} have a .. component, which fs refuses",
                     both.join(" and ")
                 ))),
             }

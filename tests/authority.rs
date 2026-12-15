@@ -7,8 +7,10 @@ use std::path::PathBuf;
 
 use dekopon_broker_host::{BrokerHostError, StorageRejection};
 use dekopon_fs_provider::{FsProvider, Read, ReadInput, Write, WriteInput};
-use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
+use dekopon_provider_sdk::provider::{
+    self, Capabilities, Capability, Code, ImportSet, Needs, Provider,
+};
+use dekopon_provider_sdk::{CommandRunOutcome, EffectKind, RiskLevel};
 use dekopon_provider_sdk_testkit::{
     Harness, HarnessError, Native, NativeOutput, StorageAccess, Workspace, conformance,
 };
@@ -227,6 +229,78 @@ fn a_put_lands_when_its_invocation_succeeds_and_a_fresh_invocation_reads_it() {
         df.starts_with(&format!("used: {} bytes\n", data.len())),
         "{df}"
     );
+}
+
+/// Runs a command line as the broker does: the proposal it makes, then the capability it names.
+fn typed(workspace: &Workspace, words: &[&str], stdin: Option<&[u8]>) -> (u8, String) {
+    let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    match provider::command::<FsProvider>(&argv, stdin.is_some()) {
+        CommandRunOutcome::Proposed {
+            capability, input, ..
+        } => {
+            let ran = call(
+                workspace,
+                StorageAccess::ReadWrite,
+                capability.as_str(),
+                &input,
+                stdin,
+            );
+            (ran.status, ran.stderr)
+        }
+        CommandRunOutcome::Rendered { status, stderr, .. } => (status, stderr),
+        CommandRunOutcome::Failed { error } => {
+            assert_eq!(error.code, Code::USAGE.as_str(), "{words:?}");
+            (Code::USAGE.status().get(), error.message)
+        }
+    }
+}
+
+#[test]
+fn a_dot_dot_command_line_exits_2_and_leaves_every_file() {
+    let workspace = Workspace::new().unwrap();
+    for words in [["mkdir", "folder"], ["mkdir", "notes"]] {
+        assert_eq!(typed(&workspace, &words, None).0, 0, "{words:?}");
+    }
+    let files: [(&str, &[u8]); 7] = [
+        ("archive", b"archive\n"),
+        ("folder/a", b"folder a\n"),
+        ("a", b"root a\n"),
+        ("b", b"root b\n"),
+        ("c", b"root c\n"),
+        ("d", b"root d\n"),
+        ("notes/x", b"x\n"),
+    ];
+    for (path, bytes) in files {
+        assert_eq!(
+            typed(&workspace, &["put", path], Some(bytes)).0,
+            0,
+            "{path}"
+        );
+    }
+    let listing = |path: &str| typed(&workspace, &["ls", "-l", path], None);
+    let before = (listing("/"), listing("folder"), listing("notes"));
+
+    for (words, stdin, path) in [
+        (&["mv", "folder/a", "archive/.."][..], None, "archive/.."),
+        (&["mv", "archive/../d", "e"], None, "archive/../d"),
+        (&["rm", "archive/../b"], None, "archive/../b"),
+        (
+            &["put", "archive/../c"],
+            Some(&b"new c\n"[..]),
+            "archive/../c",
+        ),
+        (&["cat", "./notes/../notes/x"], None, "./notes/../notes/x"),
+    ] {
+        let (status, stderr) = typed(&workspace, words, stdin);
+        assert_eq!(status, 2, "{words:?}: {stderr}");
+        assert!(stderr.contains(&format!("'{path}'")), "{words:?}: {stderr}");
+    }
+
+    for (path, bytes) in files {
+        assert_eq!(cat(&workspace, path).stdout, bytes, "{path}");
+    }
+    assert!(cat(&workspace, "e").status != 0);
+    assert_eq!((listing("/"), listing("folder"), listing("notes")), before);
 }
 
 #[test]

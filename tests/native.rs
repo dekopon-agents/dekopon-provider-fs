@@ -17,7 +17,7 @@ use dekopon_provider_sdk::provider::workspace::{
 const PAGE: usize = 2;
 const MTIME: u64 = 1_765_708_200_000; // 2025-12-14T10:30:00Z
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Node {
     File(Vec<u8>),
     Dir,
@@ -369,10 +369,7 @@ fn cat_prints_a_whole_file_and_byte_slices() {
     // A range past the end prints what there is; an offset past the end prints nothing.
     assert_eq!(text(&pool, cat("notes.md", bytes(10, Some(100)))), "ree");
     assert_eq!(text(&pool, cat("notes.md", bytes(99, Some(5)))), "");
-    assert_eq!(
-        text(&pool, cat("scripts/lib/../stats.py", None)),
-        "print(1)\n"
-    );
+    assert_eq!(text(&pool, cat("./scripts/./stats.py", None)), "print(1)\n");
 }
 
 #[test]
@@ -478,7 +475,7 @@ fn errors_name_the_path_and_the_workspace_failure() {
     let above = run(&pool, cat("../etc/passwd", None)).unwrap_err();
     assert_eq!(
         above.to_string(),
-        "fs cat: '../etc/passwd': the path climbs above the workspace root"
+        "fs cat: '../etc/passwd': the path has a .. component, which fs refuses"
     );
     let ls = run(
         &pool,
@@ -629,6 +626,61 @@ fn a_path_spelled_as_a_directory_must_be_one() {
 }
 
 #[test]
+fn a_dot_dot_component_is_refused_before_anything_changes() {
+    let pool = Tree::new(&[
+        ("archive", Some(b"archive\n")),
+        ("folder", None),
+        ("folder/a", Some(b"folder a\n")),
+        ("a", Some(b"root a\n")),
+        ("b", Some(b"root b\n")),
+        ("c", Some(b"root c\n")),
+        ("d", Some(b"root d\n")),
+        ("notes", None),
+        ("notes/x", Some(b"x\n")),
+    ]);
+    let before = pool.nodes.borrow().clone();
+    let mv = |from: &str, to: &str| {
+        changed(
+            &pool,
+            WriteInput::Mv {
+                from: from.into(),
+                to: to.into(),
+            },
+        )
+    };
+    // Collapsed first, `archive/..` would be the root while `archive` is a file.
+    for (result, said) in [
+        (mv("folder/a", "archive/.."), "fs mv: 'archive/..'"),
+        (mv("archive/../d", "e"), "fs mv: 'archive/../d'"),
+        (
+            changed(
+                &pool,
+                WriteInput::Rm {
+                    path: "archive/../b".into(),
+                },
+            ),
+            "fs rm: 'archive/../b'",
+        ),
+        (
+            put(&pool, "archive/../c", b"new c\n"),
+            "fs put: 'archive/../c'",
+        ),
+        (
+            run(&pool, cat("./notes/../notes/x", None)).map(drop),
+            "fs cat: './notes/../notes/x'",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{said}: the path has a .. component, which fs refuses")
+        );
+        assert_eq!(error.code().as_str(), "path");
+    }
+    assert_eq!(*pool.nodes.borrow(), before);
+}
+
+#[test]
 fn put_refusals_keep_the_old_file() {
     let pool = Tree::fixture();
     let no_stdin = changed(
@@ -729,7 +781,7 @@ fn mv_replaces_an_existing_file_and_moves_into_a_directory() {
     .unwrap_err();
     assert_eq!(
         above.to_string(),
-        "fs mv: '../a', '../b': the paths climb above the workspace root"
+        "fs mv: '../a', '../b': the paths have a .. component, which fs refuses"
     );
     changed(
         &pool,

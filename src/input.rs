@@ -2,7 +2,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// One read of the conversation's workspace. Paths are relative to the workspace root; a leading
-/// `/` names the root, and `.` and `..` resolve inside the workspace and never above it.
+/// `/` names the root, `.` names the directory it is in, and a path with a `..` component is
+/// refused.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(try_from = "ReadArgs", into = "ReadArgs")]
 pub enum ReadInput {
@@ -303,31 +304,30 @@ impl JsonSchema for WriteInput {
     }
 }
 
-/// A path that leaves the workspace.
+/// A path with a `..` component. `fs` refuses one anywhere: collapsing `dir/..` before
+/// anything is checked would let `archive/../b` name the root's `b` while `archive` is a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AboveRoot;
+pub struct DotDot;
 
-/// The workspace path the host takes: no leading `/`, no `.`, `..` or empty component. `..`
-/// steps back within the path and never above the root. The root is the empty string.
-pub fn workspace_path(raw: &str) -> Result<String, AboveRoot> {
+/// The workspace path the host takes: no leading `/`, no `.` or empty component. The root is the
+/// empty string.
+pub fn workspace_path(raw: &str) -> Result<String, DotDot> {
     let mut parts: Vec<&str> = Vec::new();
     for part in raw.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop().ok_or(AboveRoot)?;
-            }
+            ".." => return Err(DotDot),
             part => parts.push(part),
         }
     }
     Ok(parts.join("/"))
 }
 
-/// Whether `raw` names a directory by its spelling, as POSIX reads a path that ends in `/`, `/.`
-/// or `/..`: whatever is there must be a directory.
+/// Whether `raw` names a directory by its spelling, as POSIX reads a path that ends in `/` or
+/// `/.`: whatever is there must be a directory.
 #[must_use]
 pub fn names_directory(raw: &str) -> bool {
-    raw.ends_with('/') || matches!(raw.rsplit('/').next(), Some("." | ".."))
+    raw.ends_with('/') || raw.rsplit('/').next() == Some(".")
 }
 
 /// How a workspace path is shown: the root as `/`, everything else relative.

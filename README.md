@@ -46,7 +46,7 @@ The typed inputs are one closed object per capability, `command` naming the comm
 
 ## Commands
 
-Paths are relative to the workspace root. A leading `/` names the root, `.` and `..` resolve within the path, and a path that climbs above the root is refused. A path ending in `/`, `/.` or `/..` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
+Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`). A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
 - **`fs ls [-l] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
@@ -65,9 +65,9 @@ Paths are relative to the workspace root. A leading `/` names the root, `.` and 
 
 `put` streams stdin into a staged file in 256 KiB writes and `commit`s it; it never `publish`es. A committed write replaces the path only when the invocation succeeds. A pipeline's stages finish in order, and the broker holds a committed write at the end of a pipeline until every earlier stage has succeeded. So `make_report | fs put report.md` keeps the old `report.md` when `make_report` fails. A refused write, a stdin past the limit, a failed read or an empty stdin discards the staged bytes, and the old file is kept.
 
-`put` never saves an empty file. The 0.122.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. Stdin lost partway through can't be told apart from a short one, so a check that matters can follow a put with `fs stat`.
+`put` never saves an empty file. The 0.122.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. `put` replaces a file only after reading its input to the end, and relies on the host to fail an input that broke partway.
 
-`rm`, `mv` and `mkdir` take effect at once, as the workspace defines them.
+`rm`, `mv` and `mkdir` take effect at once, as the workspace defines them. Like native tools, `fs` takes no lock: what another writer does to the workspace while a command runs is not defended against.
 
 ## Limits
 
@@ -100,7 +100,7 @@ Every error names the path and the workspace's failure (`not-found`, `already-ex
 | 1 | `workspace` | The workspace refused a call |
 | 1 | `quota-exceeded` | A write would cross a pool quota |
 | 1 | `limit` | One of the per-invocation limits above |
-| 1 | `path` | A typed input whose path climbs above the root |
+| 1 | `path` | A typed input whose path has a `..` component |
 | 1 | `path` | `put` of a path spelled as a directory (`dir/`) |
 | 1 | `stdin` | `put` with nothing piped, stdin that failed to read, or empty stdin |
 | 2 | `usage` | A command line the provider does not take |
