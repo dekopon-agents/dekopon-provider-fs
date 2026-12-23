@@ -172,5 +172,35 @@
   ],
   "commandWords": [
     "fs"
+  ],
+  "aliases": [
+    {
+      "name": "ls",
+      "word": "fs",
+      "args": [
+        "ls"
+      ]
+    },
+    {
+      "name": "stat",
+      "word": "fs",
+      "args": [
+        "stat"
+      ]
+    },
+    {
+      "name": "du",
+      "word": "fs",
+      "args": [
+        "du"
+      ]
+    },
+    {
+      "name": "df",
+      "word": "fs",
+      "args": [
+        "df"
+      ]
+    }
   ]
 }

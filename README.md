@@ -12,6 +12,8 @@ fs ls -l scripts
 fs df
 ```
 
+`ls`, `stat`, `du` and `df` also work without the `fs` prefix: `ls -l scripts` is `fs ls -l scripts`, under the same `fs.read` grant. `cat` keeps its prefix, since the agent's shell has its own `cat`. The commands that write keep theirs too.
+
 The folder is the conversation's workspace pool (`dekopon:storage/workspace`). Files outlive the turn and a broker restart, and everyone in the conversation sees the same folder. Another conversation has its own.
 
 ## Capabilities
@@ -21,7 +23,7 @@ The folder is the conversation's workspace pool (`dekopon:storage/workspace`). F
 | `fs.read` | `ls`, `cat`, `stat`, `du`, `df` | read-only | `access: read-only` |
 | `fs.write` | `put`, `mkdir`, `rm`, `mv` | local-write | `access: read-write` |
 
-Both import `dekopon:storage/workspace` and nothing else: no HTTP, no clock, no other storage. A broker grants them like this:
+Both import `dekopon:storage/workspace` and nothing else: no HTTP, no clock, no other storage. The broker must serve `dekopon:storage` 0.2.0, as 0.128.0 does; provider 0.1.0 is the one for a broker that serves the older interface. A broker grants them like this:
 
 ```yaml
 capabilities:
@@ -65,7 +67,7 @@ Paths are relative to the workspace root. A leading `/` names the root and `.` n
 
 `put` streams stdin into a staged file in 256 KiB writes and `commit`s it; it never `publish`es. A committed write replaces the path only when the invocation succeeds. A pipeline's stages finish in order, and the broker holds a committed write at the end of a pipeline until every earlier stage has succeeded. So `make_report | fs put report.md` keeps the old `report.md` when `make_report` fails. A refused write, a stdin past the limit, a failed read or an empty stdin discards the staged bytes, and the old file is kept.
 
-`put` never saves an empty file. The 0.122.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. `put` replaces a file only after reading its input to the end, and relies on the host to fail an input that broke partway.
+`put` never saves an empty file. The 0.128.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. `put` replaces a file only after reading its input to the end, and relies on the host to fail an input that broke partway.
 
 `rm`, `mv` and `mkdir` take effect at once, as the workspace defines them. Like native tools, `fs` takes no lock: what another writer does to the workspace while a command runs is not defended against.
 
@@ -76,7 +78,7 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 | Limit | Value | When crossed |
 |---|---|---|
 | Bytes `cat` reads (`maxReadBytesPerInvocation`) | 16 MiB | A byte range past it is refused before reading; `--lines` stops there and names the byte offset to read on from with `--offset` |
-| Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB | Refused; nothing is written |
+| Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB, the path counted | Refused; nothing is written |
 | Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
 | One read or write call | 256 KiB | `cat` never holds more than one slice |
 
@@ -118,6 +120,6 @@ DEKOPON_BROKERD=path/to/dekopon-brokerd python3 tests/verify_broker.py
 - `tests/native.rs` runs every command over an in-memory pool behind the `Pool` trait.
 - `tests/authority.rs` checks the manifest and the grant split, using the testkit's workspace host and the built component.
 - `tests/broker.rs` checks how command lines become proposals.
-- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.122.0). It checks persistence across invocations and a broker restart, held commits settled with `commit` and `discard`, 40 plain and 40 held overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, and a grant of `fs.read` alone. CI does not run it.
+- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.128.0). It checks persistence across invocations and a broker restart, held commits settled with `commit` and `discard`, 40 plain and 40 held overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, `ls`, `stat`, `du` and `df` with and without the `fs` prefix, and a grant of `fs.read` alone. CI does not run it.
 
 Licensed under either of Apache-2.0 or MIT, at your option.

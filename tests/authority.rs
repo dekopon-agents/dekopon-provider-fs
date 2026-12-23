@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use dekopon_broker_host::{BrokerHostError, StorageRejection};
-use dekopon_fs_provider::{FsProvider, Read, ReadInput, Write, WriteInput};
+use dekopon_fs_provider::{FsProvider, Read, ReadInput, WRITE_LIMIT, Write, WriteInput};
 use dekopon_provider_sdk::provider::{
     self, Capabilities, Capability, Code, ImportSet, Needs, Provider,
 };
@@ -74,6 +74,21 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
     assert_eq!(snapshot, include_str!("fixtures/typed-manifest.json"));
     assert_eq!(manifest.id.as_str(), "fs");
     assert_eq!(manifest.command_words, ["fs"]);
+    let aliases: Vec<_> = manifest
+        .aliases
+        .iter()
+        .map(|alias| (alias.name.as_str(), alias.word.as_str(), &alias.args[..]))
+        .collect();
+    let short = ["ls", "stat", "du", "df"].map(str::to_owned);
+    assert_eq!(
+        aliases,
+        [
+            ("ls", "fs", &short[0..1]),
+            ("stat", "fs", &short[1..2]),
+            ("du", "fs", &short[2..3]),
+            ("df", "fs", &short[3..4]),
+        ]
+    );
     let ids: Vec<&str> = manifest
         .capabilities
         .iter()
@@ -229,6 +244,34 @@ fn a_put_lands_when_its_invocation_succeeds_and_a_fresh_invocation_reads_it() {
         df.starts_with(&format!("used: {} bytes\n", data.len())),
         "{df}"
     );
+}
+
+#[test]
+fn a_put_may_fill_the_write_budget_its_path_counted_and_one_byte_more_is_refused_in_words() {
+    let workspace = Workspace::new().unwrap();
+    let path = "full.bin";
+    let put = |length: usize| {
+        call(
+            &workspace,
+            StorageAccess::ReadWrite,
+            "fs.write",
+            &json!({"command": "put", "path": path}),
+            Some(&vec![b'z'; length]),
+        )
+    };
+    let most = usize::try_from(WRITE_LIMIT).unwrap() - path.len();
+    let full = put(most);
+    assert_eq!(full.status, 0, "{}", full.stderr);
+    let over = put(most + 1);
+    assert_eq!(over.status, 1, "{}", over.stderr);
+    assert!(
+        over.stderr.contains(
+            "fs put: 'full.bin': stdin and the path are together longer than the 16777216 bytes (16 MiB) one fs put may write; nothing was written"
+        ),
+        "{}",
+        over.stderr
+    );
+    assert_eq!(cat(&workspace, path).stdout.len(), most);
 }
 
 /// Runs a command line as the broker does: the proposal it makes, then the capability it names.

@@ -11,7 +11,7 @@ const PATHS: &str = "Paths are relative to the conversation's workspace, which e
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs ls -l scripts\n  fs df\n\nls, cat, stat, du and df need fs.read; put, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls."
+    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs ls -l scripts\n  fs df\n\nls, cat, stat, du and df need fs.read; put, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -68,7 +68,7 @@ enum Command {
     Df,
     /// Save piped stdin to a file
     #[command(
-        long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one only when the whole pipeline succeeds: if an earlier command fails, the old file is kept. Its directory must exist (fs mkdir -p). Empty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB; a quota refusal writes nothing and names the limit.",
+        long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one only when the whole pipeline succeeds: if an earlier command fails, the old file is kept. Its directory must exist (fs mkdir -p). Empty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB, its path counted; a quota refusal writes nothing and names the limit.",
         after_help = PATHS
     )]
     Put { path: String },

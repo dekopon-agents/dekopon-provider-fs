@@ -6,7 +6,7 @@ mod pool;
 mod run;
 
 use dekopon_provider_sdk::provider::{
-    self, Capability, Proposal, Provider, Stdout, Storage, Usage, Workspace,
+    self, Alias, Capability, Proposal, Provider, Stdout, Storage, Usage, Workspace,
 };
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 
@@ -23,9 +23,25 @@ pub struct Read;
 /// `fs.write`: put, mkdir, rm and mv.
 pub struct Write;
 
+/// `name` typed alone runs `fs` with `args` before the agent's own.
+const fn short(name: &'static str, args: &'static [&'static str]) -> Alias {
+    Alias {
+        name,
+        word: "fs",
+        args,
+    }
+}
+
 impl Provider for FsProvider {
     const ID: &'static str = "fs";
     const COMMAND_WORDS: &'static [&'static str] = &["fs"];
+    // `cat` is a word of the agent's shell, so it can't be one.
+    const ALIASES: &'static [Alias] = &[
+        short("ls", &["ls"]),
+        short("stat", &["stat"]),
+        short("du", &["du"]),
+        short("df", &["df"]),
+    ];
     const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, mkdir, rm and mv change it";
     type Args = commands::Fs;
     type Capabilities = (Read, Write);

@@ -5,10 +5,10 @@ Runs the built component in a real broker with a real workspace pool and checks,
 side of the socket: a put read back in a fresh invocation and after a broker restart; a held put
 settled with discard and with commit; a file past one 256 KiB host read round-tripping byte for
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
-conversations that don't see each other's files; and a grant of fs.read alone refusing every write
-command.
+conversations that don't see each other's files; ls, stat, du and df answering without the fs prefix
+as they do with it; and a grant of fs.read alone refusing every write command.
 
-The 0.122.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
+The 0.128.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
 refuses an empty read, so that loss is an error the agent sees and never an emptied file. Each
 overwrite below is checked to either land or keep the old bytes, never to empty the file; a put
 refused for empty stdin is sent again, as an agent would, and the retries are counted and printed.
@@ -30,7 +30,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BROKER = os.environ.get("DEKOPON_BROKERD", "dekopon-brokerd")
 COMPONENT = pathlib.Path(os.environ.get("DEKOPON_PROVIDER_COMPONENT", ROOT / "fs-provider.wasm"))
-VERSION = "dekopon-brokerd 0.122.0"
+VERSION = "dekopon-brokerd 0.128.0"
 SUBJECT = "drn:slack:user:t0123abc:u9xyz"
 TRACE_PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 API = "dekopon.dev/broker/v1alpha2"
@@ -148,8 +148,8 @@ class Broker:
         if self.socket.exists():
             self.socket.unlink()
 
-    def run(self, argv, stdin=None, conversation="c0123abc", hold=None):
-        """Runs `fs argv` as one agent invocation. With `hold` ("commit" or "discard") the run asks
+    def run(self, argv, stdin=None, conversation="c0123abc", hold=None, word="fs"):
+        """Runs `word argv` as one agent invocation. With `hold` ("commit" or "discard") the run asks
         the broker to hold its committed writes and settles them with that answer."""
         self.sequence += 1
         invocation = f"fs-verify-{os.getpid()}-{self.sequence}"
@@ -172,7 +172,7 @@ class Broker:
             },
             "traceParent": TRACE_PARENT,
             "invocation": invocation,
-            "word": "fs",
+            "word": word,
             "argv": [{"text": word} for word in argv],
             "assets": [],
             "sendsRemaining": 0,
@@ -302,6 +302,23 @@ def refused(broker, argv, stdin=None, **kwargs):
     return stdout, result
 
 
+def same_without_prefix(broker, argv):
+    """`argv` typed without the fs prefix answers as `fs argv` does, through fs.read."""
+    short = broker.run(argv[1:], word=argv[0])
+    full = broker.run(argv)
+    answers = []
+    for stdout, response, _ in (short, full):
+        outcome = outcome_of(response)
+        if outcome["type"] == "invoked":
+            result = invoked(response, "fs.read")
+            answers.append((stdout, result["outcome"], status_of(result), message_of(result)))
+        else:
+            assert outcome["type"] in ("rendered", "refused"), response
+            answers.append((stdout, outcome))
+    assert answers[0] == answers[1], (argv, answers)
+    return answers[0]
+
+
 def home_dir():
     temporary = tempfile.TemporaryDirectory(prefix="fs-broker-")
     home = pathlib.Path(temporary.name).resolve()
@@ -364,6 +381,17 @@ def main():
             print(ok(broker, ["du", "scripts"]).decode().strip().replace("\n", ", "))
             print(ok(broker, ["df"]).decode().rstrip().replace("\n", "\n  "))
 
+            for argv in (["ls"], ["ls", "-l"], ["ls", "-l", "scripts"], ["stat", "report.md"], ["du"],
+                         ["du", "scripts"], ["df"]):
+                stdout, _, status, _ = same_without_prefix(broker, argv)
+                assert status == 0 and stdout, (argv, stdout)
+            _, _, status, message = same_without_prefix(broker, ["stat", "nope"])
+            assert status == 1 and "fs stat: 'nope': not-found" in message, message
+            for argv in (["ls", "--help"], ["stat"], ["ls", ".."]):
+                same_without_prefix(broker, argv)
+            print("ls, stat, du and df answer without the fs prefix as with it, refusals and help included")
+            print("  " + ok(broker, ["ls", "-l"]).decode().rstrip().replace("\n", "\n  "))
+
         with Broker(home) as broker:
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             same(ok(broker, ["cat", "big.bin"]), big)
@@ -402,8 +430,13 @@ def main():
                                 (["mv", "report.md", "r.md"], None)]:
                 stdout, response, _ = broker.run(argv, stdin)
                 outcome = outcome_of(response)
-                assert stdout == b"" and outcome["type"] == "notGranted", response
-                print(f"a grant of fs.read alone: fs {' '.join(argv)}: {outcome['type']}")
+                assert stdout == b"" and outcome["type"] == "rendered", response
+                assert outcome["status"] == 127, response
+                assert "fs.write isn't granted in this chat" in outcome["stderr"], response
+                print(f"a grant of fs.read alone: fs {' '.join(argv)}: exit 127: {outcome['stderr'].strip()}")
+            stdout, _, status, _ = same_without_prefix(broker, ["ls", "-l"])
+            assert status == 0 and b"report.md" in stdout, stdout
+            print("  ls -l answers as fs ls -l")
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             print("  and report.md is unchanged")
         print(f"puts sent again after the broker lost their stdin: {RETRIES['count']}")

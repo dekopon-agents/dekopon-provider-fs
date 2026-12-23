@@ -56,7 +56,7 @@ pub enum FsError {
     ReadTooLarge { path: String, wanted: u64 },
     /// `cat --lines` ran out of read budget at byte `at`, inside line `line`.
     LinesStopped { path: String, line: u64, at: u64 },
-    /// Piped stdin is longer than one invocation may write.
+    /// Piped stdin and the path are together longer than one invocation may write.
     StdinTooLarge { path: String },
     /// The command would make more workspace calls than one invocation may.
     TooManyCalls { op: Op, path: String },
@@ -129,6 +129,7 @@ fn failure(f: &mut fmt::Formatter<'_>, op: Op, failure: &workspace::Failure) -> 
         F::PermissionDenied => {
             "permission-denied: this grant reads the workspace and does not write it"
         }
+        F::Changed => "changed: another writer changed the path",
         F::Closed => "closed: the staged file was already finished",
         F::Io => "io: the workspace could not complete the call",
     };
@@ -179,7 +180,7 @@ impl fmt::Display for FsError {
             ),
             Self::StdinTooLarge { path } => write!(
                 f,
-                "fs put: '{}': stdin is longer than the {WRITE_LIMIT} bytes (16 MiB) one fs put may write; nothing was written",
+                "fs put: '{}': stdin and the path are together longer than the {WRITE_LIMIT} bytes (16 MiB) one fs put may write; nothing was written",
                 shown(path)
             ),
             Self::TooManyCalls { op, path } => write!(

@@ -1,6 +1,8 @@
 use std::io::{Read, Write};
 
-use dekopon_provider_sdk::provider::workspace::{EntryKind, EntryStat, Failure, StorageError};
+use dekopon_provider_sdk::provider::workspace::{
+    EntryKind, EntryStat, Expect, Failure, StorageError,
+};
 
 use crate::error::{FsError, Op, limit_name};
 use crate::format::{entry_line, time};
@@ -402,7 +404,8 @@ fn put<P: Pool, R: Read>(
                 });
             }
         };
-        if written + read as u64 > WRITE_LIMIT {
+        // The commit counts the path against the same budget.
+        if written + read as u64 + path.len() as u64 > WRITE_LIMIT {
             break Some(FsError::StdinTooLarge {
                 path: path.to_owned(),
             });
@@ -427,7 +430,7 @@ fn put<P: Pool, R: Read>(
     }
     pool.call(path)?;
     pool.pool
-        .commit(staged)
+        .commit(staged, Expect::Any)
         .map_err(|error| pool.failed(path, error))
 }
 
