@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use dekopon_provider_sdk::provider::workspace::{
-    EntryStat, File, Listing, PoolUsage, StageFrom, StagedFile, StorageError,
+    EntryStat, Expect, File, Listing, PoolUsage, StageFrom, StagedFile, StorageError,
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
 
@@ -9,7 +9,8 @@ use crate::error::{FsError, Op};
 
 /// The bytes one invocation reads: the broker's default `maxReadBytesPerInvocation`.
 pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
-/// The bytes one invocation writes: the broker's default `maxWriteBytesPerInvocation`.
+/// The bytes one invocation writes, its path included: the broker's default
+/// `maxWriteBytesPerInvocation`.
 pub const WRITE_LIMIT: u64 = 16 * 1024 * 1024;
 /// The workspace calls one invocation makes: the broker's default `maxHostCallsPerInvocation`.
 pub const CALL_LIMIT: u32 = 4_096;
@@ -27,11 +28,12 @@ pub trait Pool {
     fn read_at(&self, file: &Self::File, offset: u64, max: u32) -> Result<Vec<u8>, StorageError>;
     fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError>;
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError>;
-    /// Starts an empty staged file that replaces `path` when committed.
+    /// Starts an empty staged file for `path`.
     fn stage(&self, path: &str) -> Result<Self::Staged, StorageError>;
     fn write_at(&self, file: &Self::Staged, offset: u64, bytes: &[u8]) -> Result<(), StorageError>;
-    /// Marks the staged bytes to replace the path when the invocation succeeds.
-    fn commit(&self, file: Self::Staged) -> Result<(), StorageError>;
+    /// Queues the staged bytes to land at their path when the invocation succeeds, if the path
+    /// then holds what `expect` says.
+    fn commit(&self, file: Self::Staged, expect: Expect<&Self::File>) -> Result<(), StorageError>;
     fn discard(&self, file: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
@@ -65,8 +67,8 @@ impl Pool for Storage<Workspace> {
     }
     // `commit`, never `publish`: the broker holds a committed write until the invocation, and
     // every earlier stage of its pipeline, has succeeded.
-    fn commit(&self, file: StagedFile) -> Result<(), StorageError> {
-        file.commit()
+    fn commit(&self, file: StagedFile, expect: Expect<&File>) -> Result<(), StorageError> {
+        file.commit(expect)
     }
     fn discard(&self, file: StagedFile) {
         file.discard();

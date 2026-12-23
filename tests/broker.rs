@@ -153,6 +153,10 @@ fn help_says_what_each_command_does_and_its_limits() {
     }
     assert!(top.contains("fs.read") && top.contains("fs.write"), "{top}");
     assert!(top.contains("16 MiB"), "{top}");
+    assert!(
+        top.contains("ls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."),
+        "{top}"
+    );
     assert!(help(&["cat", "--help"]).contains("16 MiB"));
     assert!(help(&["cat", "--help"]).contains("sed -n"));
     let put = help(&["put", "--help"]);

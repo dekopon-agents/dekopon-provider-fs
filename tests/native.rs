@@ -10,7 +10,7 @@ use dekopon_fs_provider::{
 };
 use dekopon_provider_sdk::provider::Failure as _;
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
+    DirEntry, EntryKind, EntryStat, Expect, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
     StorageError,
 };
 
@@ -237,7 +237,11 @@ impl Pool for Tree {
         staged[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
-    fn commit(&self, file: Staged) -> Result<(), StorageError> {
+    fn commit(&self, file: Staged, expect: Expect<&Vec<u8>>) -> Result<(), StorageError> {
+        assert!(
+            matches!(expect, Expect::Any),
+            "fs put replaces whatever is at the path"
+        );
         self.nodes
             .borrow_mut()
             .insert(file.path, Node::File(file.bytes.into_inner()));
@@ -303,6 +307,7 @@ impl Pool for Tree {
             max_file_bytes: 100 * 1024 * 1024,
             broker_headroom_bytes: 40 * 1024 * 1024 * 1024,
             headroom_bytes: cap - used,
+            max_call_bytes: 16 * 1024 * 1024,
             limiting: QuotaLimit::PoolBytes,
         }
     }
