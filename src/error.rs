@@ -3,6 +3,7 @@ use std::fmt;
 use dekopon_provider_sdk::provider::workspace::{self, QuotaLimit, QuotaRefusal};
 use dekopon_provider_sdk::provider::{Code, Failure};
 
+use crate::edit::Places;
 use crate::input::shown;
 use crate::pool::{CALL_LIMIT, READ_LIMIT, WRITE_LIMIT};
 
@@ -10,6 +11,7 @@ const WORKSPACE: Code = Code::new("workspace").exiting(1);
 const QUOTA: Code = Code::new("quota-exceeded").exiting(1);
 const LIMIT: Code = Code::new("limit").exiting(1);
 const PATH: Code = Code::new("path").exiting(1);
+const EDIT: Code = Code::new("edit").exiting(1);
 const STDIN: Code = Code::new("stdin").exiting(1);
 
 /// The command a failure belongs to; its name starts every message.
@@ -20,6 +22,7 @@ pub enum Op {
     Stat,
     Du,
     Put,
+    Edit,
     Mkdir,
     Rm,
     Mv,
@@ -33,11 +36,33 @@ impl Op {
             Self::Stat => "stat",
             Self::Du => "du",
             Self::Put => "put",
+            Self::Edit => "edit",
             Self::Mkdir => "mkdir",
             Self::Rm => "rm",
             Self::Mv => "mv",
         }
     }
+}
+
+/// Which of one invocation's budgets the files of an `edit` would pass together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Budget {
+    Read,
+    Write,
+}
+
+/// Why `edit` can't change one of its files.
+#[derive(Debug)]
+pub enum Unedited {
+    /// The workspace refused a call on `path`.
+    Workspace {
+        path: String,
+        failure: workspace::Failure,
+    },
+    /// The text is not in the file. `crlf`: it spans lines, and the file's lines end in CRLF.
+    NotFound { path: String, crlf: bool },
+    /// The text is there more than once, and not every place was asked for.
+    Repeated { path: String, places: Places },
 }
 
 #[derive(Debug)]
@@ -58,6 +83,10 @@ pub enum FsError {
     LinesStopped { path: String, line: u64, at: u64 },
     /// Piped stdin and the path are together longer than one invocation may write.
     StdinTooLarge { path: String },
+    /// Every file `edit` can't change, in the order they were named.
+    Unedited { files: Vec<Unedited> },
+    /// The files of one `edit` are together longer than one invocation may read or write.
+    EditTooLarge { budget: Budget },
     /// The command would make more workspace calls than one invocation may.
     TooManyCalls { op: Op, path: String },
     /// `put` with nothing piped.
@@ -136,6 +165,32 @@ fn failure(f: &mut fmt::Formatter<'_>, op: Op, failure: &workspace::Failure) -> 
     f.write_str(text)
 }
 
+impl fmt::Display for Unedited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::Workspace { path, .. }
+        | Self::NotFound { path, .. }
+        | Self::Repeated { path, .. }) = self;
+        write!(f, "fs edit: '{}': ", shown(path))?;
+        match self {
+            Self::Workspace {
+                failure: refused, ..
+            } => failure(f, Op::Edit, refused)?,
+            Self::NotFound { crlf, .. } => {
+                f.write_str("--old was not found")?;
+                if *crlf {
+                    f.write_str("; the file has CRLF line endings")?;
+                }
+            }
+            Self::Repeated { places, .. } => write!(
+                f,
+                "--old is there {} times, {places}; add surrounding lines, or pass --all",
+                places.count()
+            )?,
+        }
+        f.write_str("; nothing was written")
+    }
+}
+
 impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -146,7 +201,7 @@ impl fmt::Display for FsError {
             } => {
                 write!(f, "fs {}: '{}': ", op.name(), shown(path))?;
                 failure(f, *op, refused)?;
-                if *op == Op::Put {
+                if matches!(op, Op::Put | Op::Edit) {
                     f.write_str("; nothing was written")?;
                 }
                 Ok(())
@@ -181,6 +236,28 @@ impl fmt::Display for FsError {
             Self::StdinTooLarge { path } => write!(
                 f,
                 "fs put: '{}': stdin and the path are together longer than the {WRITE_LIMIT} bytes (16 MiB) one fs put may write; nothing was written",
+                shown(path)
+            ),
+            Self::Unedited { files } => {
+                for (index, file) in files.iter().enumerate() {
+                    let gap = if index == 0 { "" } else { "\n" };
+                    write!(f, "{gap}{file}")?;
+                }
+                Ok(())
+            }
+            Self::EditTooLarge { budget } => {
+                let (files, limit, verb) = match budget {
+                    Budget::Read => ("the files", READ_LIMIT, "read"),
+                    Budget::Write => ("the edited files and their paths", WRITE_LIMIT, "write"),
+                };
+                write!(
+                    f,
+                    "fs edit: {files} are together longer than the {limit} bytes (16 MiB) one fs edit may {verb}; edit fewer or smaller files at a time; nothing was written"
+                )
+            }
+            Self::TooManyCalls { op: Op::Edit, path } => write!(
+                f,
+                "fs edit: '{}': this would take more than the {CALL_LIMIT} workspace calls one fs command may make; name fewer files; nothing was written",
                 shown(path)
             ),
             Self::TooManyCalls { op, path } => write!(
@@ -221,7 +298,9 @@ impl Failure for FsError {
             Self::ReadTooLarge { .. }
             | Self::LinesStopped { .. }
             | Self::StdinTooLarge { .. }
+            | Self::EditTooLarge { .. }
             | Self::TooManyCalls { .. } => LIMIT,
+            Self::Unedited { .. } => EDIT,
             Self::NoStdin { .. } | Self::EmptyStdin { .. } | Self::Stdin { .. } => STDIN,
         }
     }

@@ -4,9 +4,12 @@ use dekopon_provider_sdk::provider::workspace::{
     EntryKind, EntryStat, Expect, Failure, StorageError,
 };
 
-use crate::error::{FsError, Op, limit_name};
+use crate::edit::{Needle, Places};
+use crate::error::{Budget, FsError, Op, Unedited, limit_name};
 use crate::format::{entry_line, time};
-use crate::input::{DotDot, ReadInput, Slice, WriteInput, names_directory, shown, workspace_path};
+use crate::input::{
+    DotDot, ReadInput, Replacement, Slice, WriteInput, names_directory, shown, workspace_path,
+};
 use crate::pool::{CHUNK, Counted, Pool, WRITE_LIMIT};
 
 /// Why a command stopped early: a failure, or a reader that closed stdout.
@@ -55,14 +58,34 @@ fn resolve(op: Op, raw: &str) -> Result<Target<'_>, FsError> {
     })
 }
 
+/// Every target of `raws`, or one refusal naming each with a `..` component.
+fn resolve_all(op: Op, raws: &[String]) -> Result<Vec<Target<'_>>, FsError> {
+    let (mut targets, mut paths) = (Vec::with_capacity(raws.len()), Vec::new());
+    for raw in raws {
+        match target(raw) {
+            Ok(target) => targets.push(target),
+            Err(raw) => paths.push(raw),
+        }
+    }
+    if paths.is_empty() {
+        Ok(targets)
+    } else {
+        Err(FsError::DotDot { op, paths })
+    }
+}
+
 /// Runs one `fs.read` command against `pool`, printing to `out`.
 pub fn read<P: Pool, W: Write>(pool: &P, input: &ReadInput, out: &mut W) -> Result<(), FsError> {
     let step = match input {
-        ReadInput::Ls { path, long } => {
+        ReadInput::Ls {
+            path,
+            long,
+            directory,
+        } => {
             let pool = Counted::new(pool, Op::Ls);
             resolve(Op::Ls, path.as_deref().unwrap_or(""))
                 .map_err(Stop::from)
-                .and_then(|path| ls(&pool, &path, *long, out))
+                .and_then(|path| ls(&pool, &path, *long, *directory, out))
         }
         ReadInput::Cat { path, slice } => {
             let pool = Counted::new(pool, Op::Cat);
@@ -90,11 +113,12 @@ pub fn read<P: Pool, W: Write>(pool: &P, input: &ReadInput, out: &mut W) -> Resu
     }
 }
 
-/// Runs one `fs.write` command against `pool`; `put` reads `stdin`.
-pub fn write<P: Pool, R: Read>(
+/// Runs one `fs.write` command against `pool`; `put` reads `stdin`, and `edit` prints to `out`.
+pub fn write<P: Pool, R: Read, W: Write>(
     pool: &P,
     input: &WriteInput,
     stdin: Option<R>,
+    out: &mut W,
 ) -> Result<(), FsError> {
     match input {
         WriteInput::Put { path } => {
@@ -104,6 +128,19 @@ pub fn write<P: Pool, R: Read>(
                 return Err(FsError::NotAFilePath { path: path.clone() });
             }
             put(&pool, &target.path, stdin)
+        }
+        WriteInput::Edit {
+            paths,
+            replacement,
+            all,
+        } => {
+            let pool = Counted::new(pool, Op::Edit);
+            let targets = resolve_all(Op::Edit, paths)?;
+            match edit(&pool, &targets, replacement, *all, out) {
+                // The SDK fails an invocation whose stdout closed, so its commits are dropped.
+                Ok(()) | Err(Stop::Closed) => Ok(()),
+                Err(Stop::Failed(error)) => Err(error),
+            }
         }
         WriteInput::Mkdir { path, parents } => {
             let pool = Counted::new(pool, Op::Mkdir);
@@ -134,6 +171,25 @@ pub fn write<P: Pool, R: Read>(
     }
 }
 
+/// The file at `target`, open, and its size.
+fn open<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<(P::File, u64), FsError> {
+    let path = target.path.as_str();
+    if target.dir {
+        kind_checked(pool, target)?;
+    }
+    pool.call(path)?;
+    let file = pool
+        .pool
+        .open(path)
+        .map_err(|error| pool.failed(path, error))?;
+    pool.call(path)?;
+    let stat = pool
+        .pool
+        .file_stat(&file)
+        .map_err(|error| pool.failed(path, error))?;
+    Ok((file, stat.size))
+}
+
 /// The entry at `target`, refusing a file where the spelling names a directory.
 fn kind_checked<P: Pool>(
     pool: &Counted<'_, P>,
@@ -161,11 +217,12 @@ fn ls<P: Pool>(
     pool: &Counted<'_, P>,
     target: &Target<'_>,
     long: bool,
+    directory: bool,
     out: &mut impl Write,
 ) -> Step {
     let path = target.path.as_str();
     let entry = found(pool, target)?;
-    if matches!(entry.kind, EntryKind::File) {
+    if directory || matches!(entry.kind, EntryKind::File) {
         return emit(out, entry_line(path, &entry, long).as_bytes());
     }
     let mut text = String::new();
@@ -186,20 +243,7 @@ fn cat<P: Pool>(
     out: &mut impl Write,
 ) -> Step {
     let path = target.path.as_str();
-    if target.dir {
-        kind_checked(pool, target)?;
-    }
-    pool.call(path)?;
-    let file = pool
-        .pool
-        .open(path)
-        .map_err(|error| pool.failed(path, error))?;
-    pool.call(path)?;
-    let size = pool
-        .pool
-        .file_stat(&file)
-        .map_err(|error| pool.failed(path, error))?
-        .size;
+    let (file, size) = open(pool, target)?;
     match slice.unwrap_or(Slice::Bytes {
         offset: 0,
         limit: None,
@@ -432,6 +476,123 @@ fn put<P: Pool, R: Read>(
     pool.pool
         .commit(staged, Expect::Any)
         .map_err(|error| pool.failed(path, error))
+}
+
+/// A file `edit` has checked: open until its commit, and read whole.
+struct Edit<'a, F> {
+    path: &'a str,
+    file: F,
+    text: Vec<u8>,
+    places: Places,
+}
+
+/// Reads the file at `target` and finds the text in it.
+fn checked<'a, P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &'a Target<'_>,
+    needle: &Needle<'_>,
+    all: bool,
+) -> Result<Result<Edit<'a, P::File>, Unedited>, FsError> {
+    let path = target.path.as_str();
+    let (file, size) = open(pool, target)?;
+    if size > pool.read_left() {
+        return Err(FsError::EditTooLarge {
+            budget: Budget::Read,
+        });
+    }
+    let mut text = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    while (text.len() as u64) < size {
+        let left = size - text.len() as u64;
+        let want = u32::try_from(left.min(u64::from(CHUNK))).unwrap_or(CHUNK);
+        let chunk = pool.read_at(&file, path, text.len() as u64, want)?;
+        if chunk.is_empty() {
+            // Writing back less than the file held would cut it.
+            return Err(FsError::workspace(pool.op(), path, Failure::Io));
+        }
+        text.extend_from_slice(&chunk);
+    }
+    let places = needle.places(&text, all);
+    Ok(match places.count() {
+        0 => Err(Unedited::NotFound {
+            path: path.to_owned(),
+            crlf: needle.spans_lines() && text.windows(2).any(|pair| pair == b"\r\n"),
+        }),
+        count if count > 1 && !all => Err(Unedited::Repeated {
+            path: path.to_owned(),
+            places,
+        }),
+        _ => Ok(Edit {
+            path,
+            file,
+            text,
+            places,
+        }),
+    })
+}
+
+fn edit<P: Pool>(
+    pool: &Counted<'_, P>,
+    targets: &[Target<'_>],
+    replacement: &Replacement,
+    all: bool,
+    out: &mut impl Write,
+) -> Step {
+    let needle = Needle::new(replacement.old());
+    let new = replacement.replacing();
+    let (mut edits, mut files) = (Vec::with_capacity(targets.len()), Vec::new());
+    let mut writing: u64 = 0;
+    for target in targets {
+        match checked(pool, target, &needle, all) {
+            Ok(Ok(edit)) => {
+                let kept = edit.text.len() as u64 - edit.places.count() * needle.len();
+                // The commit counts the path against the same budget.
+                writing += kept + edit.places.count() * new.len() as u64 + edit.path.len() as u64;
+                edits.push(edit);
+            }
+            Ok(Err(unedited)) => files.push(unedited),
+            Err(FsError::Workspace { path, failure, .. }) => {
+                files.push(Unedited::Workspace { path, failure });
+            }
+            // A limit is the whole call's, so it is the only thing said.
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if writing > WRITE_LIMIT {
+        return Err(FsError::EditTooLarge {
+            budget: Budget::Write,
+        }
+        .into());
+    }
+    if !files.is_empty() {
+        return Err(FsError::Unedited { files }.into());
+    }
+    let mut said = String::new();
+    for Edit {
+        path,
+        file,
+        text,
+        places,
+    } in edits
+    {
+        let failed = |error| pool.failed(path, error);
+        pool.call(path)?;
+        // Dropped on a failure, a staged file is discarded.
+        let staged = pool.pool.stage(path).map_err(failed)?;
+        let mut written = 0;
+        for chunk in needle.replaced(&text, new).chunks(CHUNK as usize) {
+            pool.call(path)?;
+            pool.pool
+                .write_at(&staged, written, chunk)
+                .map_err(failed)?;
+            written += chunk.len() as u64;
+        }
+        pool.call(path)?;
+        pool.pool
+            .commit(staged, Expect::Unchanged(&file))
+            .map_err(failed)?;
+        said.push_str(&format!("{path}: replaced {}, {places}\n", places.count()));
+    }
+    emit(out, said.as_bytes())
 }
 
 fn mkdir<P: Pool>(pool: &Counted<'_, P>, path: &str, parents: bool) -> Result<(), FsError> {

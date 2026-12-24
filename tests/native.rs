@@ -1,12 +1,13 @@
 //! Every command over an in-memory pool behind `Pool`, as the provider runs over the workspace.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use dekopon_fs_provider::{
-    CHUNK, FsError, Pool, READ_LIMIT, ReadInput, Slice, WRITE_LIMIT, WriteInput, read, write,
+    CHUNK, FsError, Pool, READ_LIMIT, ReadInput, Replacement, Slice, WRITE_LIMIT, WriteInput, read,
+    write,
 };
 use dekopon_provider_sdk::provider::Failure as _;
 use dekopon_provider_sdk::provider::workspace::{
@@ -23,11 +24,31 @@ enum Node {
     Dir,
 }
 
-/// A pool with the host's path rules, two-entry list pages, commits that land at once, and an
-/// optional `pool-bytes` cap.
+/// A pool with the host's path rules, two-entry list pages, commits that land together when the
+/// command succeeds, an optional `pool-bytes` cap, and an optional path whose commit is refused.
 struct Tree {
     nodes: RefCell<BTreeMap<String, Node>>,
     cap: Option<u64>,
+    refuses: Option<&'static str>,
+    opened: Cell<usize>,
+    lists: Cell<usize>,
+    queue: RefCell<Vec<Commit>>,
+}
+
+/// A queued commit, and for `Expect::Unchanged` the file it was given.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Commit {
+    path: String,
+    bytes: Vec<u8>,
+    unchanged: Option<Opened>,
+}
+
+/// An open file; `id` counts the opens, and `read` the bytes read through it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Opened {
+    id: usize,
+    bytes: Vec<u8>,
+    read: Cell<usize>,
 }
 
 struct Staged {
@@ -56,6 +77,10 @@ impl Tree {
         Self {
             nodes: RefCell::new(nodes),
             cap: None,
+            refuses: None,
+            opened: Cell::new(0),
+            lists: Cell::new(0),
+            queue: RefCell::new(Vec::new()),
         }
     }
 
@@ -74,6 +99,18 @@ impl Tree {
     fn capped(mut self, cap: u64) -> Self {
         self.cap = Some(cap);
         self
+    }
+
+    /// Ends an invocation as the host does: its commits land if it succeeded, else none does.
+    fn finish<T>(&self, result: Result<T, FsError>) -> Result<T, FsError> {
+        for commit in self.queue.take() {
+            if result.is_ok() {
+                self.nodes
+                    .borrow_mut()
+                    .insert(commit.path, Node::File(commit.bytes));
+            }
+        }
+        result
     }
 
     fn key(path: &str) -> Result<String, StorageError> {
@@ -155,29 +192,38 @@ fn stat_of(node: &Node) -> EntryStat {
 }
 
 impl Pool for Tree {
-    type File = Vec<u8>;
+    type File = Opened;
     type Staged = Staged;
 
-    fn open(&self, path: &str) -> Result<Vec<u8>, StorageError> {
+    fn open(&self, path: &str) -> Result<Opened, StorageError> {
         match self.node(&Self::key(path)?) {
-            Some(Node::File(bytes)) => Ok(bytes),
+            Some(Node::File(bytes)) => {
+                self.opened.set(self.opened.get() + 1);
+                Ok(Opened {
+                    id: self.opened.get(),
+                    bytes,
+                    read: Cell::new(0),
+                })
+            }
             Some(Node::Dir) => Err(failed(path, Failure::IsADirectory)),
             None => Err(failed(path, Failure::NotFound)),
         }
     }
-    fn file_stat(&self, file: &Vec<u8>) -> Result<EntryStat, StorageError> {
-        Ok(stat_of(&Node::File(file.clone())))
+    fn file_stat(&self, file: &Opened) -> Result<EntryStat, StorageError> {
+        Ok(stat_of(&Node::File(file.bytes.clone())))
     }
-    fn read_at(&self, file: &Vec<u8>, offset: u64, max: u32) -> Result<Vec<u8>, StorageError> {
+    fn read_at(&self, file: &Opened, offset: u64, max: u32) -> Result<Vec<u8>, StorageError> {
         // The host caps every read at 256 KiB.
-        let start = usize::try_from(offset).unwrap().min(file.len());
-        let end = (start + max.min(CHUNK) as usize).min(file.len());
-        Ok(file[start..end].to_vec())
+        let start = usize::try_from(offset).unwrap().min(file.bytes.len());
+        let end = (start + max.min(CHUNK) as usize).min(file.bytes.len());
+        file.read.set(file.read.get() + end - start);
+        Ok(file.bytes[start..end].to_vec())
     }
     fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError> {
         Ok(self.node(&Self::key(path)?).as_ref().map(stat_of))
     }
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError> {
+        self.lists.set(self.lists.get() + 1);
         let key = Self::key(dir)?;
         match self.node(&key) {
             Some(Node::Dir) => {}
@@ -237,14 +283,19 @@ impl Pool for Tree {
         staged[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
-    fn commit(&self, file: Staged, expect: Expect<&Vec<u8>>) -> Result<(), StorageError> {
-        assert!(
-            matches!(expect, Expect::Any),
-            "fs put replaces whatever is at the path"
-        );
-        self.nodes
-            .borrow_mut()
-            .insert(file.path, Node::File(file.bytes.into_inner()));
+    fn commit(&self, file: Staged, expect: Expect<&Opened>) -> Result<(), StorageError> {
+        if self.refuses == Some(file.path.as_str()) {
+            return Err(failed(&file.path, Failure::Changed));
+        }
+        self.queue.borrow_mut().push(Commit {
+            path: file.path,
+            bytes: file.bytes.into_inner(),
+            unchanged: match expect {
+                Expect::Any => None,
+                Expect::Unchanged(opened) => Some(opened.clone()),
+                Expect::Absent => panic!("no fs command expects an absent file"),
+            },
+        });
         Ok(())
     }
     fn discard(&self, _file: Staged) {}
@@ -338,17 +389,52 @@ fn bytes(offset: u64, limit: Option<u64>) -> Option<Slice> {
 }
 
 fn put(pool: &Tree, path: &str, stdin: &[u8]) -> Result<(), FsError> {
-    write(
-        pool,
-        &WriteInput::Put {
-            path: path.to_owned(),
-        },
-        Some(Cursor::new(stdin.to_vec())),
-    )
+    let input = WriteInput::Put {
+        path: path.to_owned(),
+    };
+    let mut out = Vec::new();
+    let result = write(pool, &input, Some(Cursor::new(stdin.to_vec())), &mut out);
+    assert!(out.is_empty());
+    assert!(
+        pool.queue
+            .borrow()
+            .iter()
+            .all(|commit| commit.unchanged.is_none()),
+        "fs put replaces whatever is at the path"
+    );
+    pool.finish(result)
 }
 
 fn changed(pool: &Tree, input: WriteInput) -> Result<(), FsError> {
-    write(pool, &input, None::<Cursor<Vec<u8>>>)
+    let mut out = Vec::new();
+    let result = write(pool, &input, None::<Cursor<Vec<u8>>>, &mut out);
+    assert!(out.is_empty());
+    pool.finish(result)
+}
+
+/// `fs edit`: what it printed, or its error and proof that no file changed.
+fn edit(pool: &Tree, paths: &[&str], old: &str, new: &str, all: bool) -> Result<String, FsError> {
+    let before = pool.nodes.borrow().clone();
+    let input = WriteInput::Edit {
+        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        replacement: Replacement::new(old.to_owned(), new.to_owned()).unwrap(),
+        all,
+    };
+    let mut out = Vec::new();
+    let result = write(pool, &input, None::<Cursor<Vec<u8>>>, &mut out);
+    let result = pool.finish(result);
+    if result.is_err() {
+        assert!(out.is_empty(), "a refused edit prints nothing");
+        assert_eq!(*pool.nodes.borrow(), before);
+    }
+    result.map(|()| String::from_utf8(out).unwrap())
+}
+
+/// What a refused `fs edit` says; it exits 1.
+fn unedited(pool: &Tree, paths: &[&str], old: &str, new: &str) -> String {
+    let error = edit(pool, paths, old, new, false).unwrap_err();
+    assert_eq!(error.code().status().get(), 1);
+    error.to_string()
 }
 
 /// `sed -n 'FROM,TOp'`, for comparison.
@@ -487,6 +573,7 @@ fn errors_name_the_path_and_the_workspace_failure() {
         ReadInput::Ls {
             path: Some("gone".into()),
             long: false,
+            directory: false,
         },
     )
     .unwrap_err();
@@ -541,6 +628,7 @@ fn put_never_replaces_a_file_with_empty_or_failed_stdin() {
             path: "notes.md".into(),
         },
         Some(Broken),
+        &mut Vec::new(),
     )
     .unwrap_err();
     assert_eq!(broken.code().as_str(), "stdin");
@@ -611,7 +699,8 @@ fn a_path_spelled_as_a_directory_must_be_one() {
     assert_eq!(
         read(ReadInput::Ls {
             path: Some("archive/.".into()),
-            long: false
+            long: false,
+            directory: false,
         }),
         "fs ls: 'archive/.': not-a-directory"
     );
@@ -902,7 +991,8 @@ fn ls_pages_through_the_listing() {
             &pool,
             ReadInput::Ls {
                 path: None,
-                long: false
+                long: false,
+                directory: false,
             }
         ),
         "notes.md\nscripts/\n"
@@ -913,7 +1003,8 @@ fn ls_pages_through_the_listing() {
             &pool,
             ReadInput::Ls {
                 path: Some("scripts".into()),
-                long: false
+                long: false,
+                directory: false,
             }
         ),
         "empty/\nlib/\nstats.py\n"
@@ -923,7 +1014,8 @@ fn ls_pages_through_the_listing() {
             &pool,
             ReadInput::Ls {
                 path: Some("scripts/lib".into()),
-                long: true
+                long: true,
+                directory: false,
             }
         ),
         "-            6 2025-12-14T10:30:00Z a.py\n-            7 2025-12-14T10:30:00Z b.py\n"
@@ -933,7 +1025,8 @@ fn ls_pages_through_the_listing() {
             &pool,
             ReadInput::Ls {
                 path: Some("notes.md".into()),
-                long: true
+                long: true,
+                directory: false,
             }
         ),
         "-           13 2025-12-14T10:30:00Z notes.md\n"
@@ -978,5 +1071,292 @@ fn du_totals_a_tree_and_df_prints_the_pools_usage() {
     assert_eq!(
         text(&capped, ReadInput::Df),
         "used: 35 bytes\ncap: 1000 bytes\nfiles: 7 of 100000\nmax file: 104857600 bytes\nheadroom: 965 bytes, set by pool-bytes\nbroker headroom: 42949672960 bytes\n"
+    );
+}
+
+#[test]
+fn ls_directory_prints_its_own_entry_and_reads_no_listing() {
+    let pool = Tree::fixture();
+    let ls = |path: Option<&str>, long| {
+        text(
+            &pool,
+            ReadInput::Ls {
+                path: path.map(str::to_owned),
+                long,
+                directory: true,
+            },
+        )
+    };
+    assert_eq!(ls(Some("scripts"), false), "scripts/\n");
+    assert_eq!(ls(Some("scripts/"), false), "scripts/\n");
+    assert_eq!(
+        ls(Some("scripts"), true),
+        "d            0 2025-12-14T10:30:00Z scripts/\n"
+    );
+    assert_eq!(ls(None, false), "/\n");
+    assert_eq!(ls(Some("notes.md"), false), "notes.md\n");
+    assert_eq!(pool.lists.get(), 0);
+}
+
+#[test]
+fn edit_replaces_the_one_place_in_each_file_and_says_the_line() {
+    let pool = Tree::new(&[
+        ("a.rs", Some(b"#![forbid(x)]\nfn a() {}\n")),
+        ("src", None),
+        ("src/b.rs", Some(b"\n\n  #![forbid(x)]")),
+    ]);
+    assert_eq!(
+        edit(
+            &pool,
+            &["a.rs", "./src/b.rs"],
+            "forbid(x)",
+            "deny(x)",
+            false
+        )
+        .unwrap(),
+        "a.rs: replaced 1, at line 1\nsrc/b.rs: replaced 1, at line 3\n"
+    );
+    assert_eq!(pool.file("a.rs").unwrap(), b"#![deny(x)]\nfn a() {}\n");
+    assert_eq!(pool.file("src/b.rs").unwrap(), b"\n\n  #![deny(x)]");
+    // Empty text deletes, here everything there is.
+    edit(&pool, &["a.rs"], "fn a() {}\n", "", false).unwrap();
+    assert_eq!(pool.file("a.rs").unwrap(), b"#![deny(x)]\n");
+    edit(&pool, &["a.rs"], "#![deny(x)]\n", "", false).unwrap();
+    assert_eq!(pool.file("a.rs").unwrap(), b"");
+}
+
+#[test]
+fn edit_refuses_text_that_is_missing_or_there_more_than_once() {
+    let crowded = "x\n".repeat(11);
+    let pool = Tree::new(&[
+        ("a.rs", Some(b"one\ntwo\none\n\none one\n")),
+        ("aaa", Some(b"aaa")),
+        ("dos.txt", Some(b"one\r\ntwo\r\n")),
+        ("crowded", Some(crowded.as_bytes())),
+    ]);
+    for (path, old, said) in [
+        ("a.rs", "three", "--old was not found"),
+        ("a.rs", "one\none", "--old was not found"),
+        ("dos.txt", "three", "--old was not found"),
+        (
+            "dos.txt",
+            "one\ntwo",
+            "--old was not found; the file has CRLF line endings",
+        ),
+        (
+            "a.rs",
+            "one",
+            "--old is there 4 times, at lines 1, 3, 5; add surrounding lines, or pass --all",
+        ),
+        // Places that overlap count as two.
+        (
+            "aaa",
+            "aa",
+            "--old is there 2 times, at line 1; add surrounding lines, or pass --all",
+        ),
+        (
+            "crowded",
+            "x",
+            "--old is there 11 times, at lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and more; add surrounding lines, or pass --all",
+        ),
+    ] {
+        assert_eq!(
+            unedited(&pool, &[path], old, "new"),
+            format!("fs edit: '{path}': {said}; nothing was written")
+        );
+    }
+}
+
+#[test]
+fn edit_all_replaces_every_place_from_left_to_right() {
+    let pool = Tree::new(&[
+        ("a.rs", Some(b"one\ntwo\none\n\none one\n")),
+        ("aaa", Some(b"aaaaa")),
+    ]);
+    let all = |path: &str, old: &str, new: &str| edit(&pool, &[path], old, new, true);
+    assert_eq!(
+        all("a.rs", "one", "eleven").unwrap(),
+        "a.rs: replaced 4, at lines 1, 3, 5\n"
+    );
+    assert_eq!(
+        pool.file("a.rs").unwrap(),
+        b"eleven\ntwo\neleven\n\neleven eleven\n"
+    );
+    assert_eq!(
+        all("aaa", "aa", "b").unwrap(),
+        "aaa: replaced 2, at line 1\n"
+    );
+    assert_eq!(pool.file("aaa").unwrap(), b"bba");
+    let missing = all("aaa", "z", "y").unwrap_err().to_string();
+    assert_eq!(
+        missing,
+        "fs edit: 'aaa': --old was not found; nothing was written"
+    );
+}
+
+/// Every place of `old` in `file`, overlapping ones too, found the slow way.
+fn everywhere(file: &[u8], old: &[u8]) -> usize {
+    file.windows(old.len()).filter(|part| *part == old).count()
+}
+
+#[test]
+fn edit_finds_what_a_plain_search_finds() {
+    // Every text of up to five letters over a file of two letters that repeats in part.
+    let file = "abaababaabaababaababbaabab";
+    let pool = Tree::new(&[("f", Some(file.as_bytes()))]);
+    for length in 1..=5 {
+        for bits in 0..1_u32 << length {
+            let old: String = (0..length)
+                .map(|bit| if bits >> bit & 1 == 0 { 'a' } else { 'b' })
+                .collect();
+            pool.nodes
+                .borrow_mut()
+                .insert("f".into(), Node::File(file.into()));
+            let one = edit(&pool, &["f"], &old, "-", false).map_err(|error| error.to_string());
+            match everywhere(file.as_bytes(), old.as_bytes()) {
+                0 => assert!(one.unwrap_err().contains("not found"), "{old}"),
+                1 => assert_eq!(one.unwrap(), "f: replaced 1, at line 1\n", "{old}"),
+                count => assert!(
+                    one.unwrap_err().contains(&format!("there {count} times")),
+                    "{old}"
+                ),
+            }
+            pool.nodes
+                .borrow_mut()
+                .insert("f".into(), Node::File(file.into()));
+            if file.contains(&old) {
+                edit(&pool, &["f"], &old, "-", true).unwrap();
+                assert_eq!(pool.file("f").unwrap(), file.replace(&old, "-").as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn edit_changes_no_other_byte() {
+    // One match crosses the boundary between two host reads, and the file is over 256 KiB.
+    let mut big: Vec<u8> = (0..2 * CHUNK + 77).map(|at| (at % 251) as u8).collect();
+    let at = CHUNK as usize - 3;
+    big[at..at + 6].copy_from_slice(b"NEEDLE");
+    let cases: [(&[u8], &str, &str); 4] = [
+        (b"one\ntwo", "two", "2"),
+        (b"one\r\ntwo\r\nthree\r\n", "two", "2"),
+        (b"\xff\xfe one \x00\x80 two \xc3", "two", "deux"),
+        (&big, "NEEDLE", "a longer needle"),
+    ];
+    for (file, old, new) in cases {
+        let pool = Tree::new(&[("f", Some(file))]);
+        let start = file
+            .windows(old.len())
+            .position(|part| part == old.as_bytes())
+            .unwrap();
+        edit(&pool, &["f"], old, new, false).unwrap();
+        let expected = [&file[..start], new.as_bytes(), &file[start + old.len()..]].concat();
+        assert!(pool.file("f").unwrap() == expected, "{old}");
+    }
+}
+
+#[test]
+fn edit_names_every_file_it_cant_change_and_changes_none() {
+    let pool = Tree::new(&[
+        ("a", Some(b"old\n")),
+        ("b", Some(b"old\n")),
+        ("c", Some(b"other\n")),
+        ("d", Some(b"old\n")),
+        ("e", Some(b"old\n")),
+        ("dir", None),
+    ]);
+    assert_eq!(
+        unedited(&pool, &["a", "b", "c", "d", "e"], "old", "new"),
+        "fs edit: 'c': --old was not found; nothing was written"
+    );
+    assert_eq!(
+        unedited(
+            &pool,
+            &["gone", "a", "c", "dir", "dir/", "b/"],
+            "old",
+            "new"
+        ),
+        "fs edit: 'gone': not-found: no such file or directory; nothing was written\n\
+         fs edit: 'c': --old was not found; nothing was written\n\
+         fs edit: 'dir': is-a-directory; nothing was written\n\
+         fs edit: 'dir': is-a-directory; nothing was written\n\
+         fs edit: 'b/': not-a-directory; nothing was written"
+    );
+    // A typed input can name a path the command line refuses.
+    assert_eq!(
+        unedited(&pool, &["a", "../b", "c/.."], "old", "new"),
+        "fs edit: '../b', 'c/..': the paths have a .. component, which fs refuses"
+    );
+}
+
+#[test]
+fn edit_commits_expect_the_files_it_read_and_a_refused_commit_fails_it() {
+    let pool = Tree::new(&[("a", Some(b"old a")), ("b", Some(b"old b"))]);
+    let input = WriteInput::Edit {
+        paths: vec!["a".into(), "b".into()],
+        replacement: Replacement::new("old".into(), "new".into()).unwrap(),
+        all: false,
+    };
+    write(&pool, &input, None::<Cursor<Vec<u8>>>, &mut Vec::new()).unwrap();
+    // Two opens, each read to its end, each the file its commit expects to be unchanged.
+    let commit = |path: &str, id| Commit {
+        path: path.to_owned(),
+        bytes: format!("new {path}").into_bytes(),
+        unchanged: Some(Opened {
+            id,
+            bytes: format!("old {path}").into_bytes(),
+            read: Cell::new(5),
+        }),
+    };
+    assert_eq!(pool.queue.take(), [commit("a", 1), commit("b", 2)]);
+    assert_eq!(pool.opened.get(), 2);
+
+    let mut pool = pool;
+    pool.refuses = Some("b");
+    assert_eq!(
+        unedited(&pool, &["a", "b"], "old", "new"),
+        "fs edit: 'b': changed: another writer changed the path; nothing was written"
+    );
+}
+
+#[test]
+fn edit_stops_at_the_limits_and_says_which() {
+    let half = vec![b'a'; READ_LIMIT as usize / 2];
+    let mut more = half.clone();
+    more.extend_from_slice(b"b");
+    let pool = Tree::new(&[
+        ("half", Some(&half)),
+        ("more", Some(&more)),
+        ("small", Some(b"b")),
+    ]);
+    // The limit is all it says, though `half` lacks the text too.
+    assert_eq!(
+        unedited(&pool, &["half", "more"], "b", "c"),
+        "fs edit: the files are together longer than the 16777216 bytes (16 MiB) one fs edit may read; edit fewer or smaller files at a time; nothing was written"
+    );
+    let over = "fs edit: the edited files and their paths are together longer than the 16777216 bytes (16 MiB) one fs edit may write; edit fewer or smaller files at a time; nothing was written";
+    let room = WRITE_LIMIT as usize - half.len() - "more".len();
+    assert_eq!(
+        unedited(&pool, &["small", "more"], "b", &"c".repeat(room)),
+        over
+    );
+    // One file and its path may fill the budget, and not pass it by a byte.
+    assert_eq!(unedited(&pool, &["more"], "b", &"c".repeat(room + 1)), over);
+    let full = edit(&pool, &["more"], "b", &"c".repeat(room), false).unwrap();
+    assert_eq!(full, "more: replaced 1, at line 1\n");
+    assert_eq!(pool.file("more").unwrap().len() + 4, WRITE_LIMIT as usize);
+
+    let pool = Tree::fixture().capped(40);
+    let refused = unedited(&pool, &["notes.md"], "two", "2");
+    assert!(
+        refused.starts_with("fs edit: 'notes.md': quota-exceeded"),
+        "{refused}"
+    );
+    assert!(refused.ends_with("; nothing was written"), "{refused}");
+    let many = vec!["scripts/lib/a.py"; 1400];
+    assert_eq!(
+        unedited(&Tree::fixture(), &many, "1", "2"),
+        "fs edit: 'scripts/lib/a.py': this would take more than the 4096 workspace calls one fs command may make; name fewer files; nothing was written"
     );
 }

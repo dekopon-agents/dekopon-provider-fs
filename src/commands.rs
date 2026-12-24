@@ -1,7 +1,9 @@
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
-use crate::input::{DotDot, ReadInput, Slice, WriteInput, workspace_path};
+use crate::input::{
+    DotDot, NoReplacement, ReadInput, Replacement, Slice, WriteInput, workspace_path,
+};
 use crate::{FsProvider, Read, Write};
 
 const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root, and a path with a .. component is refused.";
@@ -10,8 +12,8 @@ const PATHS: &str = "Paths are relative to the conversation's workspace, which e
 #[command(
     name = "fs",
     version,
-    about = "Files in the conversation's workspace: save once, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs ls -l scripts\n  fs df\n\nls, cat, stat, du and df need fs.read; put, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
+    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  fs ls -l scripts\n  fs df\n\nls, cat, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -22,13 +24,22 @@ pub struct Fs {
 enum Command {
     /// List a directory; directories end in /
     #[command(
-        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC).",
+        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC). -d prints the directory's own entry instead of what is in it. Names starting with a dot are always listed, so -a and -A change nothing.",
         after_help = PATHS
     )]
     Ls {
         /// Show kind, size in bytes and modification time
         #[arg(short = 'l')]
         long: bool,
+        /// Print the directory's own entry, not what is in it
+        #[arg(short = 'd', long)]
+        directory: bool,
+        /// Changes nothing: names starting with a dot are always listed
+        #[arg(short = 'a', long)]
+        all: bool,
+        /// Changes nothing, as -a
+        #[arg(short = 'A', long)]
+        almost_all: bool,
         /// The directory; the workspace root when absent
         path: Option<String>,
     },
@@ -72,6 +83,24 @@ enum Command {
         after_help = PATHS
     )]
     Put { path: String },
+    /// Replace exact text in files, or say why not
+    #[command(
+        long_about = "Replace the text --old with --new in each FILE. It matches bytes, not a pattern, and changes no other byte. --old must be in each FILE exactly once, and places that overlap count as two; --all replaces every place. --new '' deletes. It prints a line for each file: a.rs: replaced 1, at line 56. Every FILE is checked before any is written, so when one can't be changed none is, and each that can't is named. All the files of one fs edit may total 16 MiB, both as read and as written.\n\nSeveral lines, and a whole line deleted. $( ) drops the last newline, so the text that ends with one goes in plain quotes:\n  fs edit a.rs --old \"$(cat <<'OLD'\nfn a() {\n    old();\nOLD\n)\" --new \"$(cat <<'NEW'\nfn a() {\n    new();\nNEW\n)\"\n  fs edit a.rs --old 'use std::fs;\n' --new ''",
+        after_help = PATHS
+    )]
+    Edit {
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<String>,
+        /// The text to replace
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        old: String,
+        /// The text to put there; '' deletes
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        new: String,
+        /// Replace every place, left to right
+        #[arg(long)]
+        all: bool,
+    },
     /// Make a directory
     #[command(after_help = PATHS)]
     Mkdir {
@@ -119,13 +148,38 @@ fn checked(path: String) -> Result<String, Usage> {
     }
 }
 
+/// `paths` as typed; every one with a `..` component is named together.
+fn all_checked(paths: Vec<String>) -> Result<Vec<String>, Usage> {
+    let refused: Vec<String> = paths
+        .iter()
+        .filter(|path| workspace_path(path).is_err())
+        .map(|path| format!("'{path}'"))
+        .collect();
+    let verb = match refused.len() {
+        0 => return Ok(paths),
+        1 => "has",
+        _ => "have",
+    };
+    Err(Usage::new(format!(
+        "fs: {} {verb} a .. component, which fs refuses",
+        refused.join(" and ")
+    )))
+}
+
 pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>, Usage> {
     let read = |input| Ok(Proposal::to::<Read>(input));
     let write = |input| Ok(Proposal::to::<Write>(input));
     match fs.command {
-        Command::Ls { long, path } => read(ReadInput::Ls {
+        Command::Ls {
+            long,
+            directory,
+            all: _,
+            almost_all: _,
+            path,
+        } => read(ReadInput::Ls {
             path: path.map(checked).transpose()?,
             long,
+            directory,
         }),
         Command::Cat {
             path,
@@ -156,6 +210,29 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         Command::Put { path } => write(WriteInput::Put {
             path: checked(path)?,
         }),
+        Command::Edit {
+            files,
+            old,
+            new,
+            all,
+        } => {
+            let paths = all_checked(files)?;
+            let replacement = Replacement::new(old, new).map_err(|refused| {
+                Usage::new(match refused {
+                    NoReplacement::EmptyOld => {
+                        "fs edit: --old is empty; give the text to replace; nothing was written"
+                    }
+                    NoReplacement::Same => {
+                        "fs edit: --old and --new are the same; nothing was written"
+                    }
+                })
+            })?;
+            write(WriteInput::Edit {
+                paths,
+                replacement,
+                all,
+            })
+        }
         Command::Mkdir { parents, path } => write(WriteInput::Mkdir {
             path: checked(path)?,
             parents,
@@ -164,22 +241,8 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             path: checked(path)?,
         }),
         Command::Mv { from, to } => {
-            // Both operands with a `..` component are named together.
-            let refused: Vec<String> = [&from, &to]
-                .into_iter()
-                .filter(|path| workspace_path(path).is_err())
-                .map(|path| format!("'{path}'"))
-                .collect();
-            match refused.as_slice() {
-                [] => write(WriteInput::Mv { from, to }),
-                [one] => Err(Usage::new(format!(
-                    "fs: {one} has a .. component, which fs refuses"
-                ))),
-                both => Err(Usage::new(format!(
-                    "fs: {} have a .. component, which fs refuses",
-                    both.join(" and ")
-                ))),
-            }
+            all_checked(vec![from.clone(), to.clone()])?;
+            write(WriteInput::Mv { from, to })
         }
     }
 }

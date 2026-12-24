@@ -67,6 +67,20 @@ fn read_commands_propose_fs_read() {
         read(&["ls", "-l", "scripts"]),
         json!({"command": "ls", "path": "scripts", "long": true})
     );
+    for (words, same) in [
+        (&["ls", "-la", "x"][..], &["ls", "-l", "x"][..]),
+        (&["ls", "-lA", "x"], &["ls", "-l", "x"]),
+        (&["ls", "-a"], &["ls"]),
+        (&["ls", "--all"], &["ls"]),
+        (&["ls", "--almost-all", "x"], &["ls", "x"]),
+        (&["ls", "--directory", "x"], &["ls", "-d", "x"]),
+    ] {
+        assert_eq!(read(words), read(same), "{words:?}");
+    }
+    assert_eq!(
+        read(&["ls", "-ld", "x"]),
+        json!({"command": "ls", "path": "x", "long": true, "directory": true})
+    );
     assert_eq!(
         read(&["cat", "pr.diff"]),
         json!({"command": "cat", "path": "pr.diff"})
@@ -126,6 +140,29 @@ fn write_commands_propose_fs_write() {
 }
 
 #[test]
+fn edit_proposes_the_texts_as_typed() {
+    assert_eq!(
+        write(&["edit", "a.rs", "b.rs", "--old", "x", "--new", "y"]),
+        json!({"command": "edit", "paths": ["a.rs", "b.rs"], "old": "x", "new": "y"})
+    );
+    // Without a pipe, options first, empty new text, and text that starts with a dash.
+    assert_eq!(
+        proposed(
+            &["edit", "--all", "--old", "- item\n", "--new", "", "list.md"],
+            false
+        ),
+        (
+            "fs.write".to_owned(),
+            json!({"command": "edit", "paths": ["list.md"], "old": "- item\n", "new": "", "all": true})
+        )
+    );
+    assert_eq!(
+        write(&["edit", "f", "--old", "--new", "--new", "--all"]),
+        json!({"command": "edit", "paths": ["f"], "old": "--new", "new": "--all"})
+    );
+}
+
+#[test]
 fn usage_errors_name_what_is_wrong() {
     assert!(usage(&["put", "pr.diff"], false).contains("piped stdin"));
     assert!(usage(&["cat", "../x"], false).contains("'../x' has a .. component"));
@@ -141,6 +178,24 @@ fn usage_errors_name_what_is_wrong() {
         );
     }
     assert!(usage(&["cat", "f", "--lines", "1:2", "--offset", "3"], false).contains("--offset"));
+    assert_eq!(
+        usage(&["edit", "f", "--old", "", "--new", "x"], false),
+        "fs edit: --old is empty; give the text to replace; nothing was written"
+    );
+    assert_eq!(
+        usage(&["edit", "f", "--old", "x", "--new", "x"], false),
+        "fs edit: --old and --new are the same; nothing was written"
+    );
+    assert_eq!(
+        usage(
+            &["edit", "../a", "b", "c/..", "--old", "x", "--new", "y"],
+            false
+        ),
+        "fs: '../a' and 'c/..' have a .. component, which fs refuses"
+    );
+    assert!(usage(&["edit", "f", "--old", "x"], false).contains("--new"));
+    assert!(usage(&["edit", "--old", "x", "--new", "y"], false).contains("FILE"));
+    assert!(usage(&["ls", "-R"], false).contains("-R"));
     assert!(usage(&["chmod", "f"], false).contains("chmod"));
     assert!(usage(&["rm", "-r", "dir"], false).contains("-r"));
 }
@@ -148,11 +203,19 @@ fn usage_errors_name_what_is_wrong() {
 #[test]
 fn help_says_what_each_command_does_and_its_limits() {
     let top = help(&["--help"]);
-    for word in ["ls", "cat", "stat", "du", "df", "put", "mkdir", "rm", "mv"] {
+    for word in [
+        "ls", "cat", "stat", "du", "df", "put", "edit", "mkdir", "rm", "mv",
+    ] {
         assert!(top.contains(word), "{word}: {top}");
     }
     assert!(top.contains("fs.read") && top.contains("fs.write"), "{top}");
     assert!(top.contains("16 MiB"), "{top}");
+    assert!(
+        top.contains(
+            "fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'"
+        ),
+        "{top}"
+    );
     assert!(
         top.contains("ls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."),
         "{top}"
@@ -169,11 +232,27 @@ fn help_says_what_each_command_does_and_its_limits() {
     }
     assert!(!put.contains("old file is kept"), "{put}");
     assert!(put.contains("16 MiB"), "{put}");
+    let edit = help(&["edit", "--help"]);
+    for sentence in [
+        "--old must be in each FILE exactly once, and places that overlap count as two",
+        "--old \"$(cat <<'OLD'\nfn a() {\n    old();\nOLD\n)\" --new \"$(cat <<'NEW'\n",
+        "$( ) drops the last newline",
+        "fs edit a.rs --old 'use std::fs;\n' --new ''",
+        "16 MiB",
+    ] {
+        assert!(edit.contains(sentence), "{sentence}: {edit}");
+    }
+    // A usage error shows the help whole.
+    let short = usage(&["edit", "f"], false);
+    assert!(!short.contains("truncated"), "{short}");
     assert!(help(&["rm", "--help"]).contains("empty directory"));
     assert!(help(&["mv", "--help"]).contains("replaced"));
     assert!(help(&["du", "--help"]).contains("4,096"));
     assert!(help(&["df", "--help"]).contains("headroom"));
-    assert!(help(&["ls", "--help"]).contains("-l"));
+    let ls = help(&["ls", "--help"]);
+    for flag in ["-l", "-d, --directory", "-a, --all", "-A, --almost-all"] {
+        assert!(ls.contains(flag), "{flag}: {ls}");
+    }
     assert!(help(&["mkdir", "--help"]).contains("-p"));
     assert!(help(&["stat", "--help"]).contains("modification time"));
 }
