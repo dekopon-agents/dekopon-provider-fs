@@ -2,8 +2,8 @@
 """Offline witnesses for fs.read and fs.write through the dekopon-brokerd of the pinned SDK release.
 
 Runs the built component in a real broker with a real workspace pool and checks, from the agent's
-side of the socket: a put read back in a fresh invocation and after a broker restart; a held put
-settled with discard and with commit; a file past one 256 KiB host read round-tripping byte for
+side of the socket: a put read back in a fresh invocation and after a broker restart; 40 overwrites
+that each land or keep the old bytes; a file past one 256 KiB host read round-tripping byte for
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
 conversations that don't see each other's files; ls, stat, du and df answering without the fs prefix
 as they do with it; and a grant of fs.read alone refusing every write command.
@@ -148,9 +148,8 @@ class Broker:
         if self.socket.exists():
             self.socket.unlink()
 
-    def run(self, argv, stdin=None, conversation="c0123abc", hold=None, word="fs"):
-        """Runs `word argv` as one agent invocation. With `hold` ("commit" or "discard") the run asks
-        the broker to hold its committed writes and settles them with that answer."""
+    def run(self, argv, stdin=None, conversation="c0123abc", word="fs"):
+        """Runs `word argv` as one agent invocation."""
         self.sequence += 1
         invocation = f"fs-verify-{os.getpid()}-{self.sequence}"
         request = {
@@ -178,8 +177,6 @@ class Broker:
             "sendsRemaining": 0,
             "streams": {"stdin": stdin is not None},
         }
-        if hold:
-            request["holdCommit"] = True
         out_read, out_write = socket.socketpair()
         passed = [out_write]
         feeder = None
@@ -202,7 +199,6 @@ class Broker:
 
         reader = threading.Thread(target=drain)
         reader.start()
-        held = None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.connect(str(self.socket))
             write_frame(connection, {"apiVersion": API, "request": request},
@@ -212,16 +208,11 @@ class Broker:
             if feeder:
                 feeder.start()
             response = read_frame(connection)
-            # A put that fails (lost stdin) is not held; it answers at once.
-            if hold and outcome_of(response)["type"] == "held":
-                held = response
-                write_frame(connection, {"apiVersion": API, "request": {"operation": "settle", "write": hold}})
-                response = read_frame(connection)
         if feeder:
             feeder.join(timeout=60)
         reader.join(timeout=60)
         out_read.close()
-        return bytes(captured), response, held
+        return bytes(captured), response
 
 
 def outcome_of(response):
@@ -244,7 +235,7 @@ def message_of(result):
 
 
 def ok(broker, argv, stdin=None, **kwargs):
-    stdout, response, _ = broker.run(argv, stdin, **kwargs)
+    stdout, response = broker.run(argv, stdin, **kwargs)
     capability = "fs.write" if argv[0] in ("put", "mkdir", "rm", "mv") else "fs.read"
     result = invoked(response, capability)
     assert status_of(result) == 0, (argv, response)
@@ -262,7 +253,7 @@ RETRIES = {"count": 0}
 def put(broker, path, data, attempts=20, **kwargs):
     """`fs put path`, sent again while the broker loses stdin and fs put refuses the empty read."""
     for _ in range(attempts):
-        stdout, response, _ = broker.run(["put", path], data, **kwargs)
+        stdout, response = broker.run(["put", path], data, **kwargs)
         result = invoked(response, "fs.write")
         if status_of(result) == 0:
             same(stdout, b"")
@@ -272,20 +263,18 @@ def put(broker, path, data, attempts=20, **kwargs):
     raise AssertionError(f"fs put {path}: stdin lost {attempts} times in a row")
 
 
-def overwrites(broker, path, rounds, hold=None):
+def overwrites(broker, path, rounds):
     """Overwrites `path` `rounds` times. Each lands, or is refused for lost stdin and keeps the old
     bytes; none leaves the file empty. Returns how many landed and how many were refused."""
     landed = lost = 0
     current = ok(broker, ["cat", path])
     assert current, path
     for round_ in range(rounds):
-        new = f"round {round_} of {path}, {hold or 'plain'}\n".encode()
-        _, response, held = broker.run(["put", path], new, hold=hold)
+        new = f"round {round_} of {path}\n".encode()
+        _, response = broker.run(["put", path], new)
         result = invoked(response, "fs.write")
         if status_of(result) == 0:
             landed += 1
-            if hold:
-                assert held and outcome_of(held)["type"] == "held", held
             current = new
         else:
             assert EMPTY in message_of(result), response
@@ -295,7 +284,7 @@ def overwrites(broker, path, rounds, hold=None):
 
 
 def refused(broker, argv, stdin=None, **kwargs):
-    stdout, response, _ = broker.run(argv, stdin, **kwargs)
+    stdout, response = broker.run(argv, stdin, **kwargs)
     capability = "fs.write" if argv[0] in ("put", "mkdir", "rm", "mv") else "fs.read"
     result = invoked(response, capability)
     assert status_of(result) not in (0, None), (argv, response)
@@ -307,7 +296,7 @@ def same_without_prefix(broker, argv):
     short = broker.run(argv[1:], word=argv[0])
     full = broker.run(argv)
     answers = []
-    for stdout, response, _ in (short, full):
+    for stdout, response in (short, full):
         outcome = outcome_of(response)
         if outcome["type"] == "invoked":
             result = invoked(response, "fs.read")
@@ -352,23 +341,9 @@ def main():
             assert f"size: {len(big)}\n" in stat, stat
             print(f"a {len(big)}-byte file (past 64 KiB and one 256 KiB host read) round-trips byte for byte")
 
-            for _ in range(20):
-                _, response, held = broker.run(["put", "report.md"], stdin=b"draft that failed\n", hold="discard")
-                if held:
-                    break
-                assert EMPTY in message_of(invoked(response, "fs.write")), response
-                RETRIES["count"] += 1
-            print(f"held put: {outcome_of(held)['type']} -> settle discard -> {outcome_of(response)['type']}")
-            same(ok(broker, ["cat", "report.md"]), report)
-            print("  discard kept the old file")
-            put(broker, "report.md", b"final\n", hold="commit")
-            same(ok(broker, ["cat", "report.md"]), b"final\n")
-            print("  commit replaced it")
-
-            for hold in (None, "commit"):
-                landed, lost = overwrites(broker, "report.md", 40, hold=hold)
-                print(f"40 {'held-commit' if hold else 'plain'} overwrites, stdin written at once: "
-                      f"{landed} landed, {lost} refused for lost stdin and kept the old file, none emptied it")
+            landed, lost = overwrites(broker, "report.md", 40)
+            print("40 overwrites, stdin written at once: "
+                  f"{landed} landed, {lost} refused for lost stdin and kept the old file, none emptied it")
             put(broker, "report.md", b"final\n")
 
             ok(broker, ["mkdir", "-p", "scripts/lib"])
@@ -428,7 +403,7 @@ def main():
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             for argv, stdin in [(["put", "report.md"], b"x"), (["mkdir", "d"], None), (["rm", "report.md"], None),
                                 (["mv", "report.md", "r.md"], None)]:
-                stdout, response, _ = broker.run(argv, stdin)
+                stdout, response = broker.run(argv, stdin)
                 outcome = outcome_of(response)
                 assert stdout == b"" and outcome["type"] == "rendered", response
                 assert outcome["status"] == 127, response

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-24
+
+### Changed
+
+- `fs put --help` and the README say what a pipe does from dekopon 0.130.0: as in Bash, `fs put` writes what arrived even when an earlier command failed. Both show how to keep the old file instead. What `fs put` does is unchanged. An older dekopon still keeps the old file.
+
 ## 0.2.0 - 2026-12-23
 
 ### Added

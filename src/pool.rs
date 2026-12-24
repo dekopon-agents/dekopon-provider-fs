@@ -65,8 +65,7 @@ impl Pool for Storage<Workspace> {
     fn write_at(&self, file: &StagedFile, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
         file.write_at(offset, bytes)
     }
-    // `commit`, never `publish`: the broker holds a committed write until the invocation, and
-    // every earlier stage of its pipeline, has succeeded.
+    // `commit`, never `publish`: a committed write lands only when the invocation succeeds.
     fn commit(&self, file: StagedFile, expect: Expect<&File>) -> Result<(), StorageError> {
         file.commit(expect)
     }
