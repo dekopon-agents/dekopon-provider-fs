@@ -15,10 +15,9 @@ refuses one that climbs above the root; the host checks every path again.
 `fs.read` calls `open`, `read-at`, `stat`, `list` and `usage`, and nothing that writes. `fs.write`
 calls `stage` (always from an empty file), `write-at`, `commit`, `discard`, `create-directory`,
 `remove`, `rename` and `stat`. It never calls `publish`, so a saved file lands only when the
-invocation succeeds, and the broker can hold it until the rest of a pipeline has succeeded. The
-broker grants each capability on its own: `fs.read` with the workspace read-only and `fs.write`
-read-write. Under a read-only grant every write call is refused by the host with
-`permission-denied`.
+invocation succeeds. The broker grants each capability on its own: `fs.read` with the workspace
+read-only and `fs.write` read-write. Under a read-only grant every write call is refused by the
+host with `permission-denied`.
 
 Handwritten code performs no WASI filesystem, network, subprocess, environment, clock or random
 operation, and contains no `unsafe`; the only `unsafe` is wit-bindgen's export glue. The component

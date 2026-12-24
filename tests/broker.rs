@@ -160,7 +160,14 @@ fn help_says_what_each_command_does_and_its_limits() {
     assert!(help(&["cat", "--help"]).contains("16 MiB"));
     assert!(help(&["cat", "--help"]).contains("sed -n"));
     let put = help(&["put", "--help"]);
-    assert!(put.contains("old file is kept"), "{put}");
+    for sentence in [
+        "The new file replaces the old one all at once, when fs put itself succeeds.",
+        "As in Bash, a pipe whose earlier command failed still writes what arrived.",
+        "out=$(cmd) && printf '%s\\n' \"$out\" | fs put PATH",
+    ] {
+        assert!(put.contains(sentence), "{sentence}: {put}");
+    }
+    assert!(!put.contains("old file is kept"), "{put}");
     assert!(put.contains("16 MiB"), "{put}");
     assert!(help(&["rm", "--help"]).contains("empty directory"));
     assert!(help(&["mv", "--help"]).contains("replaced"));
