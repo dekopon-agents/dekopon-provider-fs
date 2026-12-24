@@ -7,8 +7,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(try_from = "ReadArgs", into = "ReadArgs")]
 pub enum ReadInput {
-    /// List a directory, or name a file; the workspace root when `path` is absent.
-    Ls { path: Option<String>, long: bool },
+    /// List a directory, or name a file; the workspace root when `path` is absent. With
+    /// `directory`, name the directory itself.
+    Ls {
+        path: Option<String>,
+        long: bool,
+        directory: bool,
+    },
     /// Print a file, whole or a slice.
     Cat { path: String, slice: Option<Slice> },
     /// Print an entry's kind, size and modification time.
@@ -45,6 +50,9 @@ pub struct ReadArgs {
     /// ls only: show kind, size and modification time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long: bool,
+    /// ls only: show the directory itself, not what is in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory: bool,
     /// cat only: the bytes or lines to print; the whole file when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<Slice>,
@@ -78,6 +86,13 @@ pub enum Slice {
 pub enum WriteInput {
     /// Save piped stdin to the file at `path`, replacing it when the invocation succeeds.
     Put { path: String },
+    /// Replace exact text in every file, or in none; at every place with `all`, else at the one
+    /// place it is.
+    Edit {
+        paths: Vec<String>,
+        replacement: Replacement,
+        all: bool,
+    },
     /// Make a directory; with `parents`, make missing parents too and accept one that exists.
     Mkdir { path: String, parents: bool },
     /// Remove a file or an empty directory.
@@ -86,11 +101,46 @@ pub enum WriteInput {
     Mv { from: String, to: String },
 }
 
+/// The text an edit looks for and what it puts there: never empty, and never the same.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Replacement {
+    old: String,
+    new: String,
+}
+
+/// Why two texts are no `Replacement`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoReplacement {
+    EmptyOld,
+    Same,
+}
+
+impl Replacement {
+    pub fn new(old: String, new: String) -> Result<Self, NoReplacement> {
+        if old.is_empty() {
+            Err(NoReplacement::EmptyOld)
+        } else if old == new {
+            Err(NoReplacement::Same)
+        } else {
+            Ok(Self { old, new })
+        }
+    }
+
+    pub(crate) const fn old(&self) -> &[u8] {
+        self.old.as_bytes()
+    }
+
+    pub(crate) const fn replacing(&self) -> &[u8] {
+        self.new.as_bytes()
+    }
+}
+
 /// The write commands.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WriteCommand {
     Put,
+    Edit,
     Mkdir,
     Rm,
     Mv,
@@ -100,7 +150,7 @@ pub enum WriteCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Change the conversation's workspace: put saves piped stdin to a file, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry."
+    description = "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry."
 )]
 pub struct WriteArgs {
     pub command: WriteCommand,
@@ -108,6 +158,20 @@ pub struct WriteArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub path: Option<String>,
+    /// edit only: the files; all are changed or none is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(length(min = 1, max = 4096)))]
+    pub paths: Vec<String>,
+    /// edit only: the text to replace, matched byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub old: Option<String>,
+    /// edit only: the text to put there; empty deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+    /// edit only: replace every place; without it `old` must be in each file exactly once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
     /// mkdir only: make missing parents too, and accept a directory that exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parents: bool,
@@ -177,6 +241,7 @@ impl TryFrom<ReadArgs> for ReadInput {
         };
         if command != ReadCommand::Ls {
             check.unused("long", args.long);
+            check.unused("directory", args.directory);
         }
         if command != ReadCommand::Cat {
             check.unused("slice", args.slice.is_some());
@@ -185,6 +250,7 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Ls => Some(Self::Ls {
                 path: args.path,
                 long: args.long,
+                directory: args.directory,
             }),
             ReadCommand::Cat => check.needed("path", args.path).map(|path| Self::Cat {
                 path,
@@ -205,18 +271,30 @@ impl TryFrom<ReadArgs> for ReadInput {
 
 impl From<ReadInput> for ReadArgs {
     fn from(input: ReadInput) -> Self {
-        let (command, path, long, slice) = match input {
-            ReadInput::Ls { path, long } => (ReadCommand::Ls, path, long, None),
-            ReadInput::Cat { path, slice } => (ReadCommand::Cat, Some(path), false, slice),
-            ReadInput::Stat { path } => (ReadCommand::Stat, Some(path), false, None),
-            ReadInput::Du { path } => (ReadCommand::Du, path, false, None),
-            ReadInput::Df => (ReadCommand::Df, None, false, None),
-        };
-        Self {
+        let bare = |command, path| Self {
             command,
             path,
-            long,
-            slice,
+            long: false,
+            directory: false,
+            slice: None,
+        };
+        match input {
+            ReadInput::Ls {
+                path,
+                long,
+                directory,
+            } => Self {
+                long,
+                directory,
+                ..bare(ReadCommand::Ls, path)
+            },
+            ReadInput::Cat { path, slice } => Self {
+                slice,
+                ..bare(ReadCommand::Cat, Some(path))
+            },
+            ReadInput::Stat { path } => bare(ReadCommand::Stat, Some(path)),
+            ReadInput::Du { path } => bare(ReadCommand::Du, path),
+            ReadInput::Df => bare(ReadCommand::Df, None),
         }
     }
 }
@@ -228,6 +306,7 @@ impl TryFrom<WriteArgs> for WriteInput {
         let command = args.command;
         let name = match command {
             WriteCommand::Put => "put",
+            WriteCommand::Edit => "edit",
             WriteCommand::Mkdir => "mkdir",
             WriteCommand::Rm => "rm",
             WriteCommand::Mv => "mv",
@@ -239,9 +318,16 @@ impl TryFrom<WriteArgs> for WriteInput {
         if command != WriteCommand::Mkdir {
             check.unused("parents", args.parents);
         }
-        if command == WriteCommand::Mv {
+        if command != WriteCommand::Edit {
+            check.unused("paths", !args.paths.is_empty());
+            check.unused("old", args.old.is_some());
+            check.unused("new", args.new.is_some());
+            check.unused("all", args.all);
+        }
+        if matches!(command, WriteCommand::Mv | WriteCommand::Edit) {
             check.unused("path", args.path.is_some());
-        } else {
+        }
+        if command != WriteCommand::Mv {
             check.unused("from", args.from.is_some());
             check.unused("to", args.to.is_some());
         }
@@ -249,6 +335,31 @@ impl TryFrom<WriteArgs> for WriteInput {
             WriteCommand::Put => check
                 .needed("path", args.path)
                 .map(|path| Self::Put { path }),
+            WriteCommand::Edit => {
+                let paths =
+                    check.needed("paths", Some(args.paths).filter(|paths| !paths.is_empty()));
+                let old = check.needed("old", args.old);
+                let new = check.needed("new", args.new);
+                let replacement = old.zip(new).and_then(|(old, new)| {
+                    Replacement::new(old, new)
+                        .map_err(|refused| {
+                            check.faults.push(match refused {
+                                NoReplacement::EmptyOld => "edit needs text in old".to_owned(),
+                                NoReplacement::Same => {
+                                    "edit needs old and new to differ".to_owned()
+                                }
+                            });
+                        })
+                        .ok()
+                });
+                paths
+                    .zip(replacement)
+                    .map(|(paths, replacement)| Self::Edit {
+                        paths,
+                        replacement,
+                        all: args.all,
+                    })
+            }
             WriteCommand::Mkdir => check.needed("path", args.path).map(|path| Self::Mkdir {
                 path,
                 parents: args.parents,
@@ -268,20 +379,40 @@ impl TryFrom<WriteArgs> for WriteInput {
 
 impl From<WriteInput> for WriteArgs {
     fn from(input: WriteInput) -> Self {
-        let (command, path, parents, from, to) = match input {
-            WriteInput::Put { path } => (WriteCommand::Put, Some(path), false, None, None),
-            WriteInput::Mkdir { path, parents } => {
-                (WriteCommand::Mkdir, Some(path), parents, None, None)
-            }
-            WriteInput::Rm { path } => (WriteCommand::Rm, Some(path), false, None, None),
-            WriteInput::Mv { from, to } => (WriteCommand::Mv, None, false, Some(from), Some(to)),
-        };
-        Self {
+        let bare = |command, path| Self {
             command,
             path,
-            parents,
-            from,
-            to,
+            paths: Vec::new(),
+            old: None,
+            new: None,
+            all: false,
+            parents: false,
+            from: None,
+            to: None,
+        };
+        match input {
+            WriteInput::Put { path } => bare(WriteCommand::Put, Some(path)),
+            WriteInput::Edit {
+                paths,
+                replacement: Replacement { old, new },
+                all,
+            } => Self {
+                paths,
+                old: Some(old),
+                new: Some(new),
+                all,
+                ..bare(WriteCommand::Edit, None)
+            },
+            WriteInput::Mkdir { path, parents } => Self {
+                parents,
+                ..bare(WriteCommand::Mkdir, Some(path))
+            },
+            WriteInput::Rm { path } => bare(WriteCommand::Rm, Some(path)),
+            WriteInput::Mv { from, to } => Self {
+                from: Some(from),
+                to: Some(to),
+                ..bare(WriteCommand::Mv, None)
+            },
         }
     }
 }

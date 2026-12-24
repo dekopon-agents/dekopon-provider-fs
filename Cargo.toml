@@ -2,11 +2,11 @@
 
 [package]
 name = "dekopon-fs-provider"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT OR Apache-2.0"
-description = "fs commands over a Dekopon conversation's workspace: ls, cat, stat, du, df, put, mkdir, rm, mv"
+description = "fs commands over a Dekopon conversation's workspace: ls, cat, stat, du, df, put, edit, mkdir, rm, mv"
 repository = "https://github.com/dekopon-agents/dekopon-provider-fs"
 publish = false
 

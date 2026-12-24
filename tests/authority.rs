@@ -117,7 +117,7 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
     );
     assert_eq!(
         manifest.capabilities[1].input_schema["properties"]["command"]["enum"],
-        json!(["put", "mkdir", "rm", "mv"])
+        json!(["put", "edit", "mkdir", "rm", "mv"])
     );
 }
 
@@ -152,6 +152,37 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
     let read =
         serde_json::from_value::<ReadInput>(json!({"command": "cat", "long": true})).unwrap_err();
     assert_eq!(read.to_string(), "cat does not take long; cat needs path");
+    for (input, said) in [
+        (
+            json!({"command": "edit", "path": "a", "old": "x"}),
+            "edit does not take path; edit needs paths; edit needs new",
+        ),
+        (
+            json!({"command": "edit", "old": "", "new": "x"}),
+            "edit needs paths; edit needs text in old",
+        ),
+        (
+            json!({"command": "edit", "paths": ["a"], "old": "x", "new": "x"}),
+            "edit needs old and new to differ",
+        ),
+        (
+            json!({"command": "rm", "path": "a", "paths": ["b"], "old": "x", "new": "y", "all": true}),
+            "rm does not take paths; rm does not take old; rm does not take new; rm does not take all",
+        ),
+    ] {
+        let refused = serde_json::from_value::<WriteInput>(input.clone()).unwrap_err();
+        assert_eq!(refused.to_string(), said);
+        let ran = call(
+            &workspace,
+            StorageAccess::ReadWrite,
+            "fs.write",
+            &input,
+            None,
+        );
+        assert_eq!(ran.status, 2, "{}", ran.stderr);
+    }
+    let read = serde_json::from_value::<ReadInput>(json!({"command": "df", "directory": true}));
+    assert_eq!(read.unwrap_err().to_string(), "df does not take directory");
 }
 
 #[test]
@@ -180,6 +211,10 @@ fn a_read_only_grant_refuses_every_write_command_and_changes_nothing() {
             Some(&b"over\n"[..]),
         ),
         (json!({"command": "put", "path": "new.txt"}), Some(b"x")),
+        (
+            json!({"command": "edit", "paths": ["keep.txt"], "old": "kept", "new": "lost"}),
+            None,
+        ),
         (json!({"command": "mkdir", "path": "other"}), None),
         (
             json!({"command": "mkdir", "path": "a/b", "parents": true}),
@@ -299,6 +334,55 @@ fn typed(workspace: &Workspace, words: &[&str], stdin: Option<&[u8]>) -> (u8, St
 }
 
 #[test]
+fn an_edit_lands_in_every_file_or_in_none() {
+    let workspace = Workspace::new().unwrap();
+    for (path, bytes) in [("a", "old a\n"), ("b", "old b\n"), ("c", "other\n")] {
+        let put = typed(&workspace, &["put", path], Some(bytes.as_bytes()));
+        assert_eq!(put.0, 0, "{}", put.1);
+    }
+    let edit = |paths: &[&str]| {
+        let input = json!({"command": "edit", "paths": paths, "old": "old", "new": "new"});
+        call(
+            &workspace,
+            StorageAccess::ReadWrite,
+            "fs.write",
+            &input,
+            None,
+        )
+    };
+    let holds = |a: &str, b: &str| {
+        assert_eq!(cat(&workspace, "a").stdout, a.as_bytes());
+        assert_eq!(cat(&workspace, "b").stdout, b.as_bytes());
+    };
+    let refused = edit(&["a", "b", "c"]);
+    assert_eq!(refused.status, 1);
+    assert_eq!(
+        refused.stderr,
+        "fs edit: 'c': --old was not found; nothing was written\n"
+    );
+    assert!(refused.stdout.is_empty());
+    holds("old a\n", "old b\n");
+    // Named twice, `a` is not the file the second commit expects once the first is applied: the
+    // host refuses the call after the lines are printed, as it does when another writer was there.
+    let refused = edit(&["b", "a", "./a"]);
+    assert_eq!(refused.status, 1);
+    assert!(refused.stdout.starts_with(b"b: replaced 1, at line 1\n"));
+    assert!(
+        refused.stderr.contains("/a") && refused.stderr.contains("changed"),
+        "{}",
+        refused.stderr
+    );
+    holds("old a\n", "old b\n");
+    let edited = edit(&["a", "b"]);
+    assert_eq!(edited.status, 0, "{}", edited.stderr);
+    assert_eq!(
+        edited.stdout,
+        b"a: replaced 1, at line 1\nb: replaced 1, at line 1\n"
+    );
+    holds("new a\n", "new b\n");
+}
+
+#[test]
 fn a_dot_dot_command_line_exits_2_and_leaves_every_file() {
     let workspace = Workspace::new().unwrap();
     for words in [["mkdir", "folder"], ["mkdir", "notes"]] {
@@ -327,6 +411,11 @@ fn a_dot_dot_command_line_exits_2_and_leaves_every_file() {
         (&["mv", "folder/a", "archive/.."][..], None, "archive/.."),
         (&["mv", "archive/../d", "e"], None, "archive/../d"),
         (&["rm", "archive/../b"], None, "archive/../b"),
+        (
+            &["edit", "a", "archive/../b", "--old", "root", "--new", "top"],
+            None,
+            "archive/../b",
+        ),
         (
             &["put", "archive/../c"],
             Some(&b"new c\n"[..]),

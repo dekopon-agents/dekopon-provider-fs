@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-24
+
+### Added
+
+- `fs edit FILE... --old TEXT --new TEXT [--all]`, under `fs.write`, replaces exact text in every file it names, or says why not and writes nothing. Without `--all` the text must be in each file exactly once.
+- `ls -d` prints the directory's own entry. `ls -a` and `-A` are accepted and change nothing: names starting with a dot are always listed.
+
 ## 0.2.1 - 2026-12-24
 
 ### Changed

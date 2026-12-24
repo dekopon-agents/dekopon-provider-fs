@@ -6,7 +6,8 @@ side of the socket: a put read back in a fresh invocation and after a broker res
 that each land or keep the old bytes; a file past one 256 KiB host read round-tripping byte for
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
 conversations that don't see each other's files; ls, stat, du and df answering without the fs prefix
-as they do with it; and a grant of fs.read alone refusing every write command.
+as they do with it; fs edit changing one file, several, none when one of them can't be changed, and
+one near the 16 MiB limits; and a grant of fs.read alone refusing every write command.
 
 The 0.128.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
 refuses an empty read, so that loss is an error the agent sees and never an emptied file. Each
@@ -234,10 +235,13 @@ def message_of(result):
     return result.get("detail", {}).get("message", "")
 
 
+def capability_of(argv):
+    return "fs.write" if argv[0] in ("put", "edit", "mkdir", "rm", "mv") else "fs.read"
+
+
 def ok(broker, argv, stdin=None, **kwargs):
     stdout, response = broker.run(argv, stdin, **kwargs)
-    capability = "fs.write" if argv[0] in ("put", "mkdir", "rm", "mv") else "fs.read"
-    result = invoked(response, capability)
+    result = invoked(response, capability_of(argv))
     assert status_of(result) == 0, (argv, response)
     return stdout
 
@@ -285,8 +289,7 @@ def overwrites(broker, path, rounds):
 
 def refused(broker, argv, stdin=None, **kwargs):
     stdout, response = broker.run(argv, stdin, **kwargs)
-    capability = "fs.write" if argv[0] in ("put", "mkdir", "rm", "mv") else "fs.read"
-    result = invoked(response, capability)
+    result = invoked(response, capability_of(argv))
     assert status_of(result) not in (0, None), (argv, response)
     return stdout, result
 
@@ -306,6 +309,37 @@ def same_without_prefix(broker, argv):
             answers.append((stdout, outcome))
     assert answers[0] == answers[1], (argv, answers)
     return answers[0]
+
+
+def edits(broker):
+    """`fs edit` through the broker: one file, two, none, a file named twice, and one near 16 MiB."""
+    put(broker, "a.rs", b"#![forbid(unsafe_code)]\r\n")
+    put(broker, "b.rs", b"\n#![forbid(unsafe_code)]")
+    change = ["--old", "forbid(unsafe_code)", "--new", "deny(unsafe_code)"]
+    # The second: the provider ends well, and the broker refuses its commits, as it does when another
+    # writer was there.
+    for paths, said in ((["a.rs", "report.md", "b.rs"], "fs edit: 'report.md': --old was not found; nothing was written"),
+                        (["b.rs", "a.rs", "a.rs"], "/a.rs")):
+        _, response = broker.run(["edit", *paths, *change])
+        result = invoked(response, "fs.write")
+        assert result["outcome"] == "Failed" and message_of(result).strip() == said, response
+        assert (said == "/a.rs") == (result["detail"]["code"] == "changed"), response
+        print(f"edit {' '.join(paths)}: {result['detail']['code']}: {said}")
+        same(ok(broker, ["cat", "a.rs"]), b"#![forbid(unsafe_code)]\r\n")
+        same(ok(broker, ["cat", "b.rs"]), b"\n#![forbid(unsafe_code)]")
+    same(ok(broker, ["edit", "a.rs", "b.rs", *change]),
+         b"a.rs: replaced 1, at line 1\nb.rs: replaced 1, at line 2\n")
+    same(ok(broker, ["cat", "a.rs"]), b"#![deny(unsafe_code)]\r\n")
+    same(ok(broker, ["cat", "b.rs"]), b"\n#![deny(unsafe_code)]")
+    # The guest holds the file and its new text at once, inside the broker's default guest memory.
+    large = b"ab" * (8 * MIB - 32)
+    put(broker, "large.txt", large)
+    said = ok(broker, ["edit", "large.txt", "--all", "--old", "b", "--new", "c"])
+    same(said, f"large.txt: replaced {len(large) // 2}, at line 1\n".encode())
+    same(ok(broker, ["cat", "large.txt"]), large.replace(b"b", b"c"))
+    for path in ("a.rs", "b.rs", "large.txt"):
+        ok(broker, ["rm", path])
+    print(f"edits land whole, and one of {len(large)} bytes with {len(large) // 2} places fits")
 
 
 def home_dir():
@@ -366,6 +400,7 @@ def main():
                 same_without_prefix(broker, argv)
             print("ls, stat, du and df answer without the fs prefix as with it, refusals and help included")
             print("  " + ok(broker, ["ls", "-l"]).decode().rstrip().replace("\n", "\n  "))
+            edits(broker)
 
         with Broker(home) as broker:
             same(ok(broker, ["cat", "report.md"]), b"final\n")
@@ -401,7 +436,8 @@ def main():
 
         with Broker(home, grants={"fs.read": READ}) as broker:
             same(ok(broker, ["cat", "report.md"]), b"final\n")
-            for argv, stdin in [(["put", "report.md"], b"x"), (["mkdir", "d"], None), (["rm", "report.md"], None),
+            for argv, stdin in [(["put", "report.md"], b"x"), (["mkdir", "d"], None),
+                                (["edit", "report.md", "--old", "final", "--new", "x"], None), (["rm", "report.md"], None),
                                 (["mv", "report.md", "r.md"], None)]:
                 stdout, response = broker.run(argv, stdin)
                 outcome = outcome_of(response)

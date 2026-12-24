@@ -14,8 +14,10 @@ refuses one that climbs above the root; the host checks every path again.
 
 `fs.read` calls `open`, `read-at`, `stat`, `list` and `usage`, and nothing that writes. `fs.write`
 calls `stage` (always from an empty file), `write-at`, `commit`, `discard`, `create-directory`,
-`remove`, `rename` and `stat`. It never calls `publish`, so a saved file lands only when the
-invocation succeeds. The broker grants each capability on its own: `fs.read` with the workspace
+`remove`, `rename` and `stat`, and for `edit` also `open` and `read-at`. `edit` prints how often a
+text is in a file and on which lines, never the file's text, so a holder of `fs.write` alone can ask
+whether a file holds a given text. It never calls `publish`, so a saved or edited file lands only
+when the invocation succeeds. The broker grants each capability on its own: `fs.read` with the workspace
 read-only and `fs.write` read-write. Under a read-only grant every write call is refused by the
 host with `permission-denied`.
 

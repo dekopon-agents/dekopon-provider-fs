@@ -1,7 +1,7 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "fs",
-  "description": "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, mkdir, rm and mv change it",
+  "description": "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, edit, mkdir, rm and mv change it",
   "capabilities": [
     {
       "id": "fs.read",
@@ -22,6 +22,10 @@
               "df"
             ],
             "type": "string"
+          },
+          "directory": {
+            "description": "ls only: show the directory itself, not what is in it.",
+            "type": "boolean"
           },
           "long": {
             "description": "ls only: show kind, size and modification time.",
@@ -114,17 +118,22 @@
     },
     {
       "id": "fs.write",
-      "description": "Save piped stdin to a file, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved file replaces the old one only when the invocation succeeds",
+      "description": "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds",
       "effect": "local-write",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Change the conversation's workspace: put saves piped stdin to a file, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry.",
+        "description": "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry.",
         "properties": {
+          "all": {
+            "description": "edit only: replace every place; without it `old` must be in each file exactly once.",
+            "type": "boolean"
+          },
           "command": {
             "description": "The write commands.",
             "enum": [
               "put",
+              "edit",
               "mkdir",
               "rm",
               "mv"
@@ -134,6 +143,21 @@
           "from": {
             "description": "mv only: the entry to move.",
             "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new": {
+            "description": "edit only: the text to put there; empty deletes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old": {
+            "description": "edit only: the text to replace, matched byte for byte.",
             "minLength": 1,
             "type": [
               "string",
@@ -152,6 +176,15 @@
               "string",
               "null"
             ]
+          },
+          "paths": {
+            "description": "edit only: the files; all are changed or none is.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
           },
           "to": {
             "description": "mv only: where it goes; into it when it is a directory.",

@@ -1,13 +1,14 @@
 # dekopon-provider-fs
 
-`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `put`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`. Reads and writes are separate capabilities, so Cedar grants them apart.
+`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `put`, `edit`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`. Reads and writes are separate capabilities, so Cedar grants them apart.
 
-An agent saves a diff, a data file or a script once and reads it back in later turns, whole or a slice at a time:
+An agent saves a diff, a data file or a script once, changes part of it in place, and reads it back in later turns, whole or a slice at a time:
 
 ```sh
 gh pr diff 42 | fs put pr.diff
 fs cat pr.diff --lines 120:180
 fs cat scripts/stats.py | python -
+fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'
 fs ls -l scripts
 fs df
 ```
@@ -21,7 +22,7 @@ The folder is the conversation's workspace pool (`dekopon:storage/workspace`). F
 | Capability | Commands | Effect | Workspace grant |
 |---|---|---|---|
 | `fs.read` | `ls`, `cat`, `stat`, `du`, `df` | read-only | `access: read-only` |
-| `fs.write` | `put`, `mkdir`, `rm`, `mv` | local-write | `access: read-write` |
+| `fs.write` | `put`, `edit`, `mkdir`, `rm`, `mv` | local-write | `access: read-write` |
 
 Both import `dekopon:storage/workspace` and nothing else: no HTTP, no clock, no other storage. The broker must serve `dekopon:storage` 0.2.0, as 0.128.0 does; provider 0.1.0 is the one for a broker that serves the older interface. A broker grants them like this:
 
@@ -44,19 +45,21 @@ The typed inputs are one closed object per capability, `command` naming the comm
 ```json
 {"command": "cat", "path": "pr.diff", "slice": {"by": "lines", "from": 120, "to": 180}}
 {"command": "mv", "from": "draft.md", "to": "reports/"}
+{"command": "edit", "paths": ["a.rs", "b.rs"], "old": "forbid(unsafe_code)", "new": "deny(unsafe_code)"}
 ```
 
 ## Commands
 
 Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`). A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
-- **`fs ls [-l] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
+- **`fs ls [-l] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
 - **`fs cat PATH --lines A:B`** prints lines A to B, counted from 1 as `sed -n 'A,Bp'` counts them: a last line without a newline is a line and is printed without one, `A:` runs to the end, B before A prints line A alone, and a range past the end prints what there is.
 - **`fs stat PATH`** prints path, kind, size and modification time.
 - **`fs du [PATH]`** totals bytes, files and directories under a path, the path itself not counted.
 - **`fs df`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom.
 - **`cmd | fs put PATH`** saves piped stdin to PATH, replacing any file there. Its directory must exist. Empty stdin is refused and writes nothing (see below).
+- **`fs edit FILE... --old TEXT --new TEXT [--all]`** replaces exact text in every file, or says why not and writes nothing (see below).
 - **`fs mkdir [-p] PATH`** makes a directory. `-p` makes missing parents and accepts a directory that exists.
 - **`fs rm PATH`** removes a file or an empty directory. A directory with entries is refused.
 - **`fs mv FROM TO`** moves an entry. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.
@@ -77,7 +80,48 @@ When `make_report` fails, `fs put` never runs. This is for text: `$( )` drops tr
 
 `put` never saves an empty file. The 0.128.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. `put` replaces a file only after reading its input to the end, and relies on the host to fail an input that broke partway.
 
-`rm`, `mv` and `mkdir` take effect at once, as the workspace defines them. Like native tools, `fs` takes no lock: what another writer does to the workspace while a command runs is not defended against.
+### How `edit` changes files
+
+`edit` matches bytes, not a pattern, and changes no byte outside the match. It adds no newline. `--old` must be in each file exactly once, and places that overlap count as two: `aa` is in `aaa` twice. `--all` replaces every place, from left to right. `--new ''` deletes. Either text may start with `-`.
+
+It prints a line for each file and no text from the file, naming ten lines at most:
+
+```
+a.rs: replaced 1, at line 56
+b.rs: replaced 3, at lines 12, 40, 88
+```
+
+Every file is read and checked before any is written, and each one that can't be changed is named:
+
+```
+fs edit: 'a.rs': --old was not found; nothing was written
+fs edit: 'b.rs': --old was not found; the file has CRLF line endings; nothing was written
+fs edit: 'c.rs': --old is there 3 times, at lines 12, 40, 88; add surrounding lines, or pass --all; nothing was written
+```
+
+Text of several lines goes in a quoted here-document. `$( )` drops the last newline, so to delete a whole line put the text in plain quotes:
+
+```sh
+fs edit a.rs --old "$(cat <<'OLD'
+fn a() {
+    old();
+OLD
+)" --new "$(cat <<'NEW'
+fn a() {
+    new();
+NEW
+)"
+fs edit a.rs --old 'use std::fs;
+' --new ''
+```
+
+Each file is `commit`ted on the condition that it is still the file `edit` read, and the broker applies a call's commits all together or not at all. Three limits follow:
+
+- If another writer changes a file while `edit` runs, the broker refuses the whole call after `edit` has printed its lines. The status is not 0, the broker's message names the path and says `changed`, and nothing was written. Naming one file twice in a call ends the same way.
+- If the broker itself dies while it applies an edit of several files, some can be changed and others not. Each file is whole.
+- Someone with `fs.write` and not `fs.read` can use `edit` to ask whether a file holds a given text. It never shows any.
+
+`rm`, `mv` and `mkdir` take effect at once, as the workspace defines them. Like native tools, `fs` takes no lock: except in `edit`, what another writer does to the workspace while a command runs is not defended against.
 
 ## Limits
 
@@ -87,8 +131,10 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 |---|---|---|
 | Bytes `cat` reads (`maxReadBytesPerInvocation`) | 16 MiB | A byte range past it is refused before reading; `--lines` stops there and names the byte offset to read on from with `--offset` |
 | Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB, the path counted | Refused; nothing is written |
+| Bytes `edit` reads, over all its files | 16 MiB | Refused, and it is the only thing said; nothing is written |
+| Bytes `edit` writes, over all its files | 16 MiB, the paths counted | The same |
 | Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
-| One read or write call | 256 KiB | `cat` never holds more than one slice |
+| One read or write call | 256 KiB | `cat` never holds more than one slice; `edit` holds its files whole |
 
 If an operator lowers a per-invocation budget, the host refuses first and the call fails as a host error.
 
@@ -102,7 +148,7 @@ Reads and writes to other paths keep working.
 
 ## Errors
 
-Every error names the path and the workspace's failure (`not-found`, `already-exists`, `invalid-path`, `name-too-long`, `not-a-directory`, `is-a-directory`, `not-empty`, `permission-denied`, `quota-exceeded`, `io`).
+Every error names the path and the workspace's failure (`not-found`, `already-exists`, `invalid-path`, `name-too-long`, `not-a-directory`, `is-a-directory`, `not-empty`, `permission-denied`, `quota-exceeded`, `changed`, `io`).
 
 | Exit | Code | When |
 |---|---|---|
@@ -112,10 +158,11 @@ Every error names the path and the workspace's failure (`not-found`, `already-ex
 | 1 | `limit` | One of the per-invocation limits above |
 | 1 | `path` | A typed input whose path has a `..` component |
 | 1 | `path` | `put` of a path spelled as a directory (`dir/`) |
+| 1 | `edit` | `edit` can't change one or more of its files: the text is missing or repeated, or the workspace refused to open or read one |
 | 1 | `stdin` | `put` with nothing piped, stdin that failed to read, or empty stdin |
-| 2 | `usage` | A command line the provider does not take |
+| 2 | `usage` | A command line the provider does not take, such as `edit` with an empty `--old`, or with `--old` and `--new` the same |
 | 2 | `invalid-input` | A typed input the provider does not take, such as `long` on `cat` |
-| 141 | | The reader of stdout went away |
+| 141 | | The reader of stdout went away; an `edit` that ends so writes nothing |
 
 ## Building and testing
 
@@ -128,6 +175,6 @@ DEKOPON_BROKERD=path/to/dekopon-brokerd python3 tests/verify_broker.py
 - `tests/native.rs` runs every command over an in-memory pool behind the `Pool` trait.
 - `tests/authority.rs` checks the manifest and the grant split, using the testkit's workspace host and the built component.
 - `tests/broker.rs` checks how command lines become proposals.
-- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.128.0). It checks persistence across invocations and a broker restart, 40 overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, `ls`, `stat`, `du` and `df` with and without the `fs` prefix, and a grant of `fs.read` alone. CI does not run it.
+- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.128.0). It checks persistence across invocations and a broker restart, 40 overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, `ls`, `stat`, `du` and `df` with and without the `fs` prefix, edits of one file, of several and of one near 16 MiB, and a grant of `fs.read` alone. CI does not run it.
 
 Licensed under either of Apache-2.0 or MIT, at your option.

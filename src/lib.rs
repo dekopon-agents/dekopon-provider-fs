@@ -1,4 +1,5 @@
 mod commands;
+mod edit;
 mod error;
 mod format;
 mod input;
@@ -11,7 +12,7 @@ use dekopon_provider_sdk::provider::{
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 
 pub use error::{FsError, Op};
-pub use input::{ReadInput, Slice, WriteInput};
+pub use input::{NoReplacement, ReadInput, Replacement, Slice, WriteInput};
 pub use pool::{CHUNK, Pool, READ_LIMIT, WRITE_LIMIT};
 pub use run::{read, write};
 
@@ -20,7 +21,7 @@ pub struct FsProvider;
 /// `fs.read`: ls, cat, stat, du and df.
 pub struct Read;
 
-/// `fs.write`: put, mkdir, rm and mv.
+/// `fs.write`: put, edit, mkdir, rm and mv.
 pub struct Write;
 
 /// `name` typed alone runs `fs` with `args` before the agent's own.
@@ -42,7 +43,7 @@ impl Provider for FsProvider {
         short("du", &["du"]),
         short("df", &["df"]),
     ];
-    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, mkdir, rm and mv change it";
+    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, edit, mkdir, rm and mv change it";
     type Args = commands::Fs;
     type Capabilities = (Read, Write);
 
@@ -69,15 +70,15 @@ impl Capability for Read {
 impl Capability for Write {
     type Provider = FsProvider;
     const NAME: &'static str = "write";
-    const DESCRIPTION: &'static str = "Save piped stdin to a file, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved file replaces the old one only when the invocation succeeds";
+    const DESCRIPTION: &'static str = "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = WriteInput;
     type Needs = Storage<Workspace>;
     type Error = FsError;
 
-    fn run(input: Self::Input, pool: Self::Needs, _out: &mut Stdout) -> Result<(), Self::Error> {
-        write(&pool, &input, provider::stdin())
+    fn run(input: Self::Input, pool: Self::Needs, out: &mut Stdout) -> Result<(), Self::Error> {
+        write(&pool, &input, provider::stdin(), out)
     }
 }
 
