@@ -2,11 +2,11 @@
 
 [package]
 name = "dekopon-fs-provider"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT OR Apache-2.0"
-description = "fs commands over a Dekopon conversation's workspace: ls, cat, stat, du, df, put, edit, mkdir, rm, mv"
+description = "fs commands over a Dekopon conversation's workspace: ls, cat, diff, stat, du, df, put, edit, mkdir, rm, mv"
 repository = "https://github.com/dekopon-agents/dekopon-provider-fs"
 publish = false
 
@@ -20,6 +20,7 @@ dekopon-provider-sdk = "=0.128.0"
 clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "=1.0.230", features = ["derive"] }
+similar = "=3.3.0"
 
 [dev-dependencies]
 serde_json = "=1.0.157"

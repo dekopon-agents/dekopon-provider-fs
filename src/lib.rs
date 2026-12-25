@@ -1,4 +1,5 @@
 mod commands;
+mod diff;
 mod edit;
 mod error;
 mod format;
@@ -12,13 +13,13 @@ use dekopon_provider_sdk::provider::{
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 
 pub use error::{FsError, Op};
-pub use input::{NoReplacement, ReadInput, Replacement, Slice, WriteInput};
+pub use input::{Against, NoReplacement, ReadInput, Replacement, Slice, WriteInput};
 pub use pool::{CHUNK, Pool, READ_LIMIT, WRITE_LIMIT};
 pub use run::{read, write};
 
 pub struct FsProvider;
 
-/// `fs.read`: ls, cat, stat, du and df.
+/// `fs.read`: ls, cat, diff, stat, du and df.
 pub struct Read;
 
 /// `fs.write`: put, edit, mkdir, rm and mv.
@@ -43,7 +44,7 @@ impl Provider for FsProvider {
         short("du", &["du"]),
         short("df", &["df"]),
     ];
-    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, edit, mkdir, rm and mv change it";
+    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, diff, stat, du and df read it; put, edit, mkdir, rm and mv change it";
     type Args = commands::Fs;
     type Capabilities = (Read, Write);
 
@@ -55,7 +56,7 @@ impl Provider for FsProvider {
 impl Capability for Read {
     type Provider = FsProvider;
     const NAME: &'static str = "read";
-    const DESCRIPTION: &'static str = "List, print, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call";
+    const DESCRIPTION: &'static str = "List, print, compare, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;
@@ -63,7 +64,7 @@ impl Capability for Read {
     type Error = FsError;
 
     fn run(input: Self::Input, pool: Self::Needs, out: &mut Stdout) -> Result<(), Self::Error> {
-        read(&pool, &input, out)
+        read(&pool, &input, provider::stdin(), out)
     }
 }
 

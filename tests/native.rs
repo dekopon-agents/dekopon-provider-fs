@@ -4,10 +4,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::process::{Command, Stdio};
 
 use dekopon_fs_provider::{
-    CHUNK, FsError, Pool, READ_LIMIT, ReadInput, Replacement, Slice, WRITE_LIMIT, WriteInput, read,
-    write,
+    Against, CHUNK, FsError, Pool, READ_LIMIT, ReadInput, Replacement, Slice, WRITE_LIMIT,
+    WriteInput, read, write,
 };
 use dekopon_provider_sdk::provider::Failure as _;
 use dekopon_provider_sdk::provider::workspace::{
@@ -366,7 +367,7 @@ impl Pool for Tree {
 
 fn run(pool: &Tree, input: ReadInput) -> Result<Vec<u8>, FsError> {
     let mut out = Vec::new();
-    read(pool, &input, &mut out).map(|()| out)
+    read(pool, &input, None::<Cursor<Vec<u8>>>, &mut out).map(|()| out)
 }
 
 fn text(pool: &Tree, input: ReadInput) -> String {
@@ -1359,4 +1360,314 @@ fn edit_stops_at_the_limits_and_says_which() {
         unedited(&Tree::fixture(), &many, "1", "2"),
         "fs edit: 'scripts/lib/a.py': this would take more than the 4096 workspace calls one fs command may make; name fewer files; nothing was written"
     );
+}
+
+/// `fs diff OLD NEW`, or `fs diff OLD -` when `stdin` is given: what it printed, its status and
+/// what it said. The pool never changes.
+fn diff(pool: &Tree, old: &str, new: &str, stdin: Option<&[u8]>) -> (String, u8, String) {
+    let before = pool.nodes.borrow().clone();
+    let input = ReadInput::Diff {
+        old: old.to_owned(),
+        new: Against::from(new.to_owned()),
+    };
+    let mut out = Vec::new();
+    let result = read(
+        pool,
+        &input,
+        stdin.map(|bytes| Cursor::new(bytes.to_vec())),
+        &mut out,
+    );
+    assert_eq!(*pool.nodes.borrow(), before);
+    assert!(pool.queue.borrow().is_empty());
+    let (status, said) = result.map_or_else(
+        |error| (error.code().status().get(), error.to_string()),
+        |()| (0, String::new()),
+    );
+    (String::from_utf8(out).unwrap(), status, said)
+}
+
+/// Runs native `git apply` on `patch` in a folder of its own holding `files`, and returns what
+/// they hold then.
+fn git_apply(files: &[(&str, &[u8])], patch: &str) -> Vec<Vec<u8>> {
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("fs-diff-{}-{run}", std::process::id()));
+    for (path, bytes) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut git = Command::new("git")
+        .arg("apply")
+        .current_dir(&dir)
+        // No repository around the folder and no settings of whoever runs the test.
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git runs");
+    std::io::Write::write_all(&mut git.stdin.take().unwrap(), patch.as_bytes()).unwrap();
+    let applied = git.wait_with_output().unwrap();
+    assert!(
+        applied.status.success(),
+        "{}\n{patch}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let after = files
+        .iter()
+        .map(|(path, _)| std::fs::read(dir.join(path)).unwrap())
+        .collect();
+    std::fs::remove_dir_all(dir).unwrap();
+    after
+}
+
+#[test]
+fn diff_shows_one_changed_line_as_one_hunk_of_three_lines_around_it() {
+    let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let new = old.replace('5', "five");
+    let pool = Tree::new(&[
+        ("src", None),
+        ("src/old", Some(old.as_bytes())),
+        ("new", Some(new.as_bytes())),
+    ]);
+    let hunk = "--- a/src/old\n+++ b/src/old\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n";
+    for spelled in ["src/old", "/src/./old"] {
+        assert_eq!(
+            diff(&pool, spelled, "./new", None),
+            (
+                hunk.to_owned(),
+                1,
+                "fs diff: 'src/old' and 'new' differ".to_owned()
+            )
+        );
+    }
+    assert_eq!(
+        diff(&pool, "src/old", "-", Some(new.as_bytes())),
+        (
+            hunk.to_owned(),
+            1,
+            "fs diff: 'src/old' and stdin differ".to_owned()
+        )
+    );
+}
+
+#[test]
+fn diff_of_equal_files_prints_nothing_and_succeeds() {
+    let pool = Tree::new(&[
+        ("a", Some(b"one\ntwo")),
+        ("b", Some(b"one\ntwo")),
+        ("a.bin", Some(b"\0\xff")),
+        ("b.bin", Some(b"\0\xff")),
+        ("empty", Some(b"")),
+    ]);
+    let same = (String::new(), 0, String::new());
+    assert_eq!(diff(&pool, "a", "b", None), same);
+    assert_eq!(diff(&pool, "a", "-", Some(b"one\ntwo")), same);
+    assert_eq!(diff(&pool, "a.bin", "b.bin", None), same);
+    assert_eq!(diff(&pool, "empty", "-", Some(b"")), same);
+}
+
+#[test]
+fn git_apply_turns_old_into_new_and_leaves_new_alone() {
+    let many: String = (0..60).map(|line| format!("line {line}\n")).collect();
+    let scattered = many
+        .replace("line 3\n", "")
+        .replace("line 30\n", "line 30\nadded\n")
+        .replace("line 59\n", "last");
+    let mut cases: Vec<(&str, String, String)> = [
+        ("dir/f", "a\nb\n", "a\nc\n"),
+        ("f", many.as_str(), scattered.as_str()),
+        ("f", scattered.as_str(), many.as_str()),
+        ("f", "a\nb", "a\nb\n"),
+        ("f", "a\nb\n", "a\nb"),
+        ("f", "a\nb", "a\nc"),
+        ("f", "", "a\n"),
+        ("f", "a\nb\n", ""),
+        ("f", "a\r\nb\r\n", "a\r\nc\r\n"),
+        // A carriage return alone ends no line, not even the last.
+        ("f", "a\rb\nc\r", "a\rx\nc\r"),
+        ("f", "a\nc\r", "a\nd\r"),
+        ("f", "é\n-- a/f\n", "è\n++ b/f\n"),
+        ("my file \"q\".txt", "a\n", "b\n"),
+        ("tab\tand\nline", "a\n", "b\n"),
+    ]
+    .map(|(path, old, new)| (path, old.to_owned(), new.to_owned()))
+    .to_vec();
+    // Files of a few short lines drawn from a small set, so lines repeat and move.
+    let mut seed: u64 = 7;
+    let mut drawn = || {
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let lines = next() % 24;
+        let mut file: String = (0..lines).map(|_| format!("{}\n", next() % 4)).collect();
+        if next() % 3 == 0 {
+            file.pop();
+        }
+        file
+    };
+    cases.extend((0..40).map(|_| ("f", drawn(), drawn())));
+
+    for (path, old, new) in &cases {
+        if old == new {
+            continue;
+        }
+        let pool = Tree::new(&[
+            ("dir", None),
+            (path, Some(old.as_bytes())),
+            ("new", Some(new.as_bytes())),
+        ]);
+        let (patch, status, _) = diff(&pool, path, "new", None);
+        assert_eq!(status, 1);
+        assert_eq!(
+            diff(&pool, path, "-", Some(new.as_bytes())).0,
+            patch,
+            "piped text compares as a file does"
+        );
+        // `new` already has the change, so a patch that names it would not apply.
+        let after = git_apply(&[(path, old.as_bytes()), ("new", new.as_bytes())], &patch);
+        assert_eq!(after, [new.as_bytes(), new.as_bytes()], "{patch}");
+    }
+}
+
+#[test]
+fn diff_exits_2_on_trouble_and_says_what_it_is_in_one_line() {
+    let pool = Tree::new(&[
+        ("a", Some(b"a\n")),
+        ("dir", None),
+        ("nul", Some(b"a\0b\n")),
+        ("latin", Some(b"caf\xe9\n")),
+    ]);
+    let nothing_piped =
+        "fs diff: 'a': nothing is piped; - is the piped text, as in `cmd | fs diff a -`";
+    for (old, new, stdin, said) in [
+        (
+            "gone",
+            "a",
+            None,
+            "fs diff: 'gone': not-found: no such file or directory",
+        ),
+        (
+            "a",
+            "gone",
+            None,
+            "fs diff: 'gone': not-found: no such file or directory",
+        ),
+        (
+            "gone",
+            "-",
+            Some(&b"a\n"[..]),
+            "fs diff: 'gone': not-found: no such file or directory",
+        ),
+        ("a", "dir", None, "fs diff: 'dir': is-a-directory"),
+        ("a/", "a", None, "fs diff: 'a/': not-a-directory"),
+        (
+            "../a",
+            "b/..",
+            None,
+            "fs diff: '../a', 'b/..': the paths have a .. component, which fs refuses",
+        ),
+        (
+            "../a",
+            "-",
+            Some(b"a\n"),
+            "fs diff: '../a': the path has a .. component, which fs refuses",
+        ),
+        ("a", "-", None, nothing_piped),
+        (
+            "nul",
+            "a",
+            None,
+            "fs diff: 'nul' is not text (UTF-8 without NUL bytes), so its lines can't be shown; the two differ",
+        ),
+        (
+            "a",
+            "latin",
+            None,
+            "fs diff: 'latin' is not text (UTF-8 without NUL bytes), so its lines can't be shown; the two differ",
+        ),
+        (
+            "a",
+            "-",
+            Some(b"\xff"),
+            "fs diff: stdin is not text (UTF-8 without NUL bytes), so its lines can't be shown; the two differ",
+        ),
+    ] {
+        assert_eq!(
+            diff(&pool, old, new, stdin),
+            (String::new(), 2, said.to_owned()),
+            "{old} {new}"
+        );
+    }
+    let broken = read(
+        &pool,
+        &ReadInput::Diff {
+            old: "a".into(),
+            new: Against::Stdin,
+        },
+        Some(Broken),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(broken.code().status().get(), 2);
+    assert_eq!(
+        broken.to_string(),
+        "fs diff: 'a': reading stdin failed: connection reset"
+    );
+}
+
+#[test]
+fn diff_reads_16_mib_over_both_sides_and_refuses_one_byte_more() {
+    let half = "a".repeat(READ_LIMIT as usize / 2 - 1) + "\n";
+    let more = format!("{half}b");
+    let pool = Tree::new(&[
+        ("half", Some(half.as_bytes())),
+        ("same", Some(half.as_bytes())),
+        ("more", Some(more.as_bytes())),
+    ]);
+    assert_eq!(diff(&pool, "half", "same", None).1, 0);
+    assert_eq!(diff(&pool, "half", "-", Some(half.as_bytes())).1, 0);
+    let refused = |new: &str| {
+        (
+            String::new(),
+            2,
+            format!(
+                "fs diff: 'half' and {new} are together longer than the 16777216 bytes (16 MiB) one fs diff may read; compare a part of each, saved with fs cat FILE --lines A:B | fs put PART"
+            ),
+        )
+    };
+    assert_eq!(diff(&pool, "half", "more", None), refused("'more'"));
+    assert_eq!(
+        diff(&pool, "half", "-", Some(more.as_bytes())),
+        refused("stdin")
+    );
+}
+
+/// A reader of stdout that has gone away.
+struct Gone;
+
+impl std::io::Write for Gone {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn diff_leaves_a_closed_stdout_to_the_sdk() {
+    let pool = Tree::new(&[("a", Some(b"a\n")), ("b", Some(b"b\n"))]);
+    let input = ReadInput::Diff {
+        old: "a".into(),
+        new: Against::File("b".into()),
+    };
+    // The SDK then exits 141, as for every other command.
+    read(&pool, &input, None::<Cursor<Vec<u8>>>, &mut Gone).unwrap();
 }

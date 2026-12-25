@@ -102,6 +102,17 @@ fn read_commands_propose_fs_read() {
         json!({"by": "bytes", "offset": 0, "limit": 5})
     );
     assert_eq!(
+        read(&["diff", "a", "b"]),
+        json!({"command": "diff", "old": "a", "new": "b"})
+    );
+    assert_eq!(
+        proposed(&["diff", "./-", "-"], true),
+        (
+            "fs.read".to_owned(),
+            json!({"command": "diff", "old": "./-", "new": "-"})
+        )
+    );
+    assert_eq!(
         read(&["stat", "pr.diff"]),
         json!({"command": "stat", "path": "pr.diff"})
     );
@@ -195,6 +206,20 @@ fn usage_errors_name_what_is_wrong() {
     );
     assert!(usage(&["edit", "f", "--old", "x"], false).contains("--new"));
     assert!(usage(&["edit", "--old", "x", "--new", "y"], false).contains("FILE"));
+    assert_eq!(
+        usage(&["diff", "f", "-"], false),
+        "fs diff compares with piped text when NEW is -: `cmd | fs diff f -`"
+    );
+    assert_eq!(
+        usage(&["diff", "-", "f"], true),
+        "fs diff: only NEW can be -, the piped text: `cmd | fs diff f -`; a file called - is ./-"
+    );
+    assert!(usage(&["diff", "-", "-"], true).contains("`cmd | fs diff FILE -`"));
+    assert_eq!(
+        usage(&["diff", "../a", "b/.."], false),
+        "fs: '../a' and 'b/..' have a .. component, which fs refuses"
+    );
+    assert!(usage(&["diff", "f"], false).contains("<NEW>"));
     assert!(usage(&["ls", "-R"], false).contains("-R"));
     assert!(usage(&["chmod", "f"], false).contains("chmod"));
     assert!(usage(&["rm", "-r", "dir"], false).contains("-r"));
@@ -204,7 +229,7 @@ fn usage_errors_name_what_is_wrong() {
 fn help_says_what_each_command_does_and_its_limits() {
     let top = help(&["--help"]);
     for word in [
-        "ls", "cat", "stat", "du", "df", "put", "edit", "mkdir", "rm", "mv",
+        "ls", "cat", "diff", "stat", "du", "df", "put", "edit", "mkdir", "rm", "mv",
     ] {
         assert!(top.contains(word), "{word}: {top}");
     }
@@ -220,6 +245,23 @@ fn help_says_what_each_command_does_and_its_limits() {
         top.contains("ls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."),
         "{top}"
     );
+    assert!(
+        top.contains("sed s/a/b/ notes.md | fs diff notes.md -"),
+        "{top}"
+    );
+    assert!(
+        top.contains("ls, cat, diff, stat, du and df need fs.read"),
+        "{top}"
+    );
+    let diff = help(&["diff", "--help"]);
+    for sentence in [
+        "sed s/a/b/ F | fs diff F - shows a change without saving it",
+        "0 when they are the same, and nothing is printed; 1 when they differ; 2 on trouble",
+        "fs diff A B || [ $? -eq 1 ] goes on",
+        "16 MiB",
+    ] {
+        assert!(diff.contains(sentence), "{sentence}: {diff}");
+    }
     assert!(help(&["cat", "--help"]).contains("16 MiB"));
     assert!(help(&["cat", "--help"]).contains("sed -n"));
     let put = help(&["put", "--help"]);

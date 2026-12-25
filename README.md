@@ -1,6 +1,6 @@
 # dekopon-provider-fs
 
-`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `put`, `edit`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`. Reads and writes are separate capabilities, so Cedar grants them apart.
+`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `diff`, `put`, `edit`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`. Reads and writes are separate capabilities, so Cedar grants them apart.
 
 An agent saves a diff, a data file or a script once, changes part of it in place, and reads it back in later turns, whole or a slice at a time:
 
@@ -9,6 +9,7 @@ gh pr diff 42 | fs put pr.diff
 fs cat pr.diff --lines 120:180
 fs cat scripts/stats.py | python -
 fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'
+sed s/a/b/ notes.md | fs diff notes.md -
 fs ls -l scripts
 fs df
 ```
@@ -21,7 +22,7 @@ The folder is the conversation's workspace pool (`dekopon:storage/workspace`). F
 
 | Capability | Commands | Effect | Workspace grant |
 |---|---|---|---|
-| `fs.read` | `ls`, `cat`, `stat`, `du`, `df` | read-only | `access: read-only` |
+| `fs.read` | `ls`, `cat`, `diff`, `stat`, `du`, `df` | read-only | `access: read-only` |
 | `fs.write` | `put`, `edit`, `mkdir`, `rm`, `mv` | local-write | `access: read-write` |
 
 Both import `dekopon:storage/workspace` and nothing else: no HTTP, no clock, no other storage. The broker must serve `dekopon:storage` 0.2.0, as 0.128.0 does; provider 0.1.0 is the one for a broker that serves the older interface. A broker grants them like this:
@@ -44,17 +45,19 @@ The typed inputs are one closed object per capability, `command` naming the comm
 
 ```json
 {"command": "cat", "path": "pr.diff", "slice": {"by": "lines", "from": 120, "to": 180}}
+{"command": "diff", "old": "a.rs", "new": "b.rs"}
 {"command": "mv", "from": "draft.md", "to": "reports/"}
 {"command": "edit", "paths": ["a.rs", "b.rs"], "old": "forbid(unsafe_code)", "new": "deny(unsafe_code)"}
 ```
 
 ## Commands
 
-Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`). A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
+Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`), or 2 for `diff`. A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
 - **`fs ls [-l] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
 - **`fs cat PATH --lines A:B`** prints lines A to B, counted from 1 as `sed -n 'A,Bp'` counts them: a last line without a newline is a line and is printed without one, `A:` runs to the end, B before A prints line A alone, and a range past the end prints what there is.
+- **`fs diff OLD NEW`** prints what differs between two text files as a unified diff, and `fs diff OLD -` compares with piped text (see below).
 - **`fs stat PATH`** prints path, kind, size and modification time.
 - **`fs du [PATH]`** totals bytes, files and directories under a path, the path itself not counted.
 - **`fs df`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom.
@@ -65,6 +68,28 @@ Paths are relative to the workspace root. A leading `/` names the root and `.` n
 - **`fs mv FROM TO`** moves an entry. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.
 
 `fs --help` and `fs COMMAND --help` say what each command does and its limits.
+
+### What `diff` prints
+
+`diff` prints a unified diff that turns OLD into NEW, with three lines of context. It writes nothing, so it shows a change before it is saved:
+
+```sh
+$ sed 's/1024/2048/' src/config.rs | fs diff src/config.rs -
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,3 +1,3 @@
+ // Limits.
+-const LIMIT: usize = 1024;
++const LIMIT: usize = 2048;
+ const NAME: &str = "a";
+fs diff: 'src/config.rs' and stdin differ
+```
+
+The last line is on stderr. Both header lines name OLD, from the workspace root, so `git apply` in a copy of the workspace makes the change in OLD. Lines end at a line feed alone, as `git` counts them.
+
+The exit status is `diff`'s: 0 when the two are the same, and nothing is printed; 1 when they differ; 2 on trouble, such as a missing file. So a difference stops a script under `set -e` or before `&&`. `fs diff A B || [ $? -eq 1 ]` goes on after a difference and still stops on trouble.
+
+Only NEW can be `-`; a file called `-` is `./-`. Files must be text, UTF-8 without NUL bytes. When one is not, `diff` says so, and equal files are still equal. An empty pipe compares as an empty file, so a diff that removes every line can mean that the input was lost on the way in (see `put`).
 
 ### How `put` writes
 
@@ -130,13 +155,16 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 | Limit | Value | When crossed |
 |---|---|---|
 | Bytes `cat` reads (`maxReadBytesPerInvocation`) | 16 MiB | A byte range past it is refused before reading; `--lines` stops there and names the byte offset to read on from with `--offset` |
+| Bytes `diff` reads, both sides together, piped text included | 16 MiB | Refused; nothing is printed |
 | Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB, the path counted | Refused; nothing is written |
 | Bytes `edit` reads, over all its files | 16 MiB | Refused, and it is the only thing said; nothing is written |
 | Bytes `edit` writes, over all its files | 16 MiB, the paths counted | The same |
 | Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
-| One read or write call | 256 KiB | `cat` never holds more than one slice; `edit` holds its files whole |
+| One read or write call | 256 KiB | `cat` never holds more than one slice; `diff` and `edit` hold their files whole |
 
 If an operator lowers a per-invocation budget, the host refuses first and the call fails as a host error.
+
+Two files of several MiB each that differ almost everywhere can pass the broker's memory or fuel budget inside `diff`. The call then fails as a host error too, and nothing is printed.
 
 Pool quotas are the broker's `storage.fs` settings (`perPool.maxBytes`, `perPool.maxFiles`, `perPool.maxFileBytes`, `maxTotalBytes`, `minFreeDiskBytes`). A write that would cross one is refused with the limit, used, cap and requested as the workspace reports them:
 
@@ -160,8 +188,11 @@ Every error names the path and the workspace's failure (`not-found`, `already-ex
 | 1 | `path` | `put` of a path spelled as a directory (`dir/`) |
 | 1 | `edit` | `edit` can't change one or more of its files: the text is missing or repeated, or the workspace refused to open or read one |
 | 1 | `stdin` | `put` with nothing piped, stdin that failed to read, or empty stdin |
-| 2 | `usage` | A command line the provider does not take, such as `edit` with an empty `--old`, or with `--old` and `--new` the same |
+| 2 | `usage` | A command line the provider does not take, such as `edit` with an empty `--old`, or with `--old` and `--new` the same, or `diff` with `-` and nothing piped |
 | 2 | `invalid-input` | A typed input the provider does not take, such as `long` on `cat` |
+| 1 | `different` | `diff` printed a difference |
+| 2 | `not-text` | `diff` of two files that differ, one of them not text |
+| 2 | `workspace`, `limit`, `path`, `stdin` | The codes above, when the command is `diff` |
 | 141 | | The reader of stdout went away; an `edit` that ends so writes nothing |
 
 ## Building and testing
@@ -175,6 +206,6 @@ DEKOPON_BROKERD=path/to/dekopon-brokerd python3 tests/verify_broker.py
 - `tests/native.rs` runs every command over an in-memory pool behind the `Pool` trait.
 - `tests/authority.rs` checks the manifest and the grant split, using the testkit's workspace host and the built component.
 - `tests/broker.rs` checks how command lines become proposals.
-- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.128.0). It checks persistence across invocations and a broker restart, 40 overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, `ls`, `stat`, `du` and `df` with and without the `fs` prefix, edits of one file, of several and of one near 16 MiB, and a grant of `fs.read` alone. CI does not run it.
+- `tests/verify_broker.py` runs the component in a `dekopon-brokerd` of the pinned release (0.128.0). It checks persistence across invocations and a broker restart, 40 overwrites that each land or keep the old file, a file over one 256 KiB read round-tripping, a quota refusal at a lowered `perPool.maxBytes`, conversation isolation, `ls`, `stat`, `du` and `df` with and without the `fs` prefix, edits of one file, of several and of one near 16 MiB, diffs of files and of piped text, and a grant of `fs.read` alone. CI does not run it.
 
 Licensed under either of Apache-2.0 or MIT, at your option.

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
 use crate::input::{
-    DotDot, NoReplacement, ReadInput, Replacement, Slice, WriteInput, workspace_path,
+    Against, DotDot, NoReplacement, ReadInput, Replacement, Slice, WriteInput, workspace_path,
 };
 use crate::{FsProvider, Read, Write};
 
@@ -13,7 +13,7 @@ const PATHS: &str = "Paths are relative to the conversation's workspace, which e
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  fs ls -l scripts\n  fs df\n\nls, cat, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -59,6 +59,17 @@ enum Command {
         /// Print lines A to B, or from A to the end with A:
         #[arg(long, value_name = "A:B", value_parser = lines)]
         lines: Option<(u64, Option<u64>)>,
+    },
+    /// Show what differs between two text files, or a file and piped text
+    #[command(
+        long_about = "Print a unified diff that turns OLD into NEW, with three lines of context. With - as NEW, compare OLD with the text piped in: sed s/a/b/ F | fs diff F - shows a change without saving it.\n\nThe exit status is diff's: 0 when they are the same, and nothing is printed; 1 when they differ; 2 on trouble, such as a missing file. A difference therefore stops a script under set -e or before &&; fs diff A B || [ $? -eq 1 ] goes on.\n\nBoth header lines name OLD, so git apply makes the change in OLD. Files must be text, UTF-8 without NUL bytes, and one fs diff reads at most 16 MiB, both sides together. An empty pipe compares as an empty file.",
+        after_help = PATHS
+    )]
+    Diff {
+        /// The file with the old text
+        old: String,
+        /// The file with the new text, or - for piped text; a file called - is ./-
+        new: String,
     },
     /// Print an entry's kind, size and modification time
     #[command(after_help = PATHS)]
@@ -197,6 +208,20 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
                 }),
             },
         }),
+        Command::Diff { old, new } if old == "-" => Err(Usage::new(format!(
+            "fs diff: only NEW can be -, the piped text: `cmd | fs diff {} -`; a file called - is ./-",
+            if new == "-" { "FILE" } else { &new }
+        ))),
+        Command::Diff { old, new } => {
+            all_checked(vec![old.clone(), new.clone()])?;
+            let new = Against::from(new);
+            if new == Against::Stdin && !stdin_piped {
+                return Err(Usage::new(format!(
+                    "fs diff compares with piped text when NEW is -: `cmd | fs diff {old} -`"
+                )));
+            }
+            read(ReadInput::Diff { old, new })
+        }
         Command::Stat { path } => read(ReadInput::Stat {
             path: checked(path)?,
         }),
