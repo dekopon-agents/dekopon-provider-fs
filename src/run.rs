@@ -1,14 +1,16 @@
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 
 use dekopon_provider_sdk::provider::workspace::{
     EntryKind, EntryStat, Expect, Failure, StorageError,
 };
 
+use crate::diff::{text, unified};
 use crate::edit::{Needle, Places};
 use crate::error::{Budget, FsError, Op, Unedited, limit_name};
 use crate::format::{entry_line, time};
 use crate::input::{
-    DotDot, ReadInput, Replacement, Slice, WriteInput, names_directory, shown, workspace_path,
+    Against, DotDot, ReadInput, Replacement, Slice, WriteInput, names_directory, shown,
+    workspace_path,
 };
 use crate::pool::{CHUNK, Counted, Pool, WRITE_LIMIT};
 
@@ -74,8 +76,13 @@ fn resolve_all(op: Op, raws: &[String]) -> Result<Vec<Target<'_>>, FsError> {
     }
 }
 
-/// Runs one `fs.read` command against `pool`, printing to `out`.
-pub fn read<P: Pool, W: Write>(pool: &P, input: &ReadInput, out: &mut W) -> Result<(), FsError> {
+/// Runs one `fs.read` command against `pool`, printing to `out`; only `diff` reads `stdin`.
+pub fn read<P: Pool, R: Read, W: Write>(
+    pool: &P,
+    input: &ReadInput,
+    stdin: Option<R>,
+    out: &mut W,
+) -> Result<(), FsError> {
     let step = match input {
         ReadInput::Ls {
             path,
@@ -92,6 +99,10 @@ pub fn read<P: Pool, W: Write>(pool: &P, input: &ReadInput, out: &mut W) -> Resu
             resolve(Op::Cat, path)
                 .map_err(Stop::from)
                 .and_then(|path| cat(&pool, &path, *slice, out))
+        }
+        ReadInput::Diff { old, new } => {
+            let pool = Counted::new(pool, Op::Diff);
+            diff(&pool, old, new, stdin, out)
         }
         ReadInput::Stat { path } => {
             let pool = Counted::new(pool, Op::Stat);
@@ -188,6 +199,27 @@ fn open<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<(P::File,
         .file_stat(&file)
         .map_err(|error| pool.failed(path, error))?;
     Ok((file, stat.size))
+}
+
+/// The `size` bytes of an open file.
+fn whole<P: Pool>(
+    pool: &Counted<'_, P>,
+    file: &P::File,
+    path: &str,
+    size: u64,
+) -> Result<Vec<u8>, FsError> {
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    while (bytes.len() as u64) < size {
+        let left = size - bytes.len() as u64;
+        let want = u32::try_from(left.min(u64::from(CHUNK))).unwrap_or(CHUNK);
+        let chunk = pool.read_at(file, path, bytes.len() as u64, want)?;
+        if chunk.is_empty() {
+            // An `edit` that wrote back less than the file held would cut it.
+            return Err(FsError::workspace(pool.op(), path, Failure::Io));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// The entry at `target`, refusing a file where the spelling names a directory.
@@ -325,6 +357,89 @@ fn lines<P: Pool>(
     Ok(())
 }
 
+fn diff<P: Pool, R: Read>(
+    pool: &Counted<'_, P>,
+    old: &str,
+    new: &Against,
+    stdin: Option<R>,
+    out: &mut impl Write,
+) -> Step {
+    let new = match new {
+        Against::Stdin => Ok(None),
+        Against::File(path) => target(path).map(Some),
+    };
+    // Both operands with a `..` component are named together.
+    let (old, new) = match (target(old), new) {
+        (Ok(old), Ok(new)) => (old, new),
+        (old, new) => {
+            return Err(FsError::DotDot {
+                op: Op::Diff,
+                paths: old.err().into_iter().chain(new.err()).collect(),
+            }
+            .into());
+        }
+    };
+    let path = old.path.as_str();
+    let against = new
+        .as_ref()
+        .map_or(Against::Stdin, |new| Against::File(new.path.clone()));
+    let too_large = || FsError::DiffTooLarge {
+        old: path.to_owned(),
+        new: against.clone(),
+    };
+    let file = |target: &Target<'_>| {
+        let (file, size) = open(pool, target)?;
+        if size > pool.read_left() {
+            return Err(too_large());
+        }
+        whole(pool, &file, &target.path, size)
+    };
+    let before = file(&old)?;
+    let after = match (&new, stdin) {
+        (Some(new), _) => file(new)?,
+        (None, Some(stdin)) => {
+            let left = pool.read_left();
+            let mut piped = Vec::new();
+            stdin
+                .take(left + 1)
+                .read_to_end(&mut piped)
+                .map_err(|error| FsError::Stdin {
+                    op: Op::Diff,
+                    path: path.to_owned(),
+                    error: error.to_string(),
+                })?;
+            if piped.len() as u64 > left {
+                return Err(too_large().into());
+            }
+            piped
+        }
+        (None, None) => {
+            return Err(FsError::NoStdin {
+                op: Op::Diff,
+                path: path.to_owned(),
+            }
+            .into());
+        }
+    };
+    if before == after {
+        return Ok(());
+    }
+    let Some(old_text) = text(&before) else {
+        let side = Against::File(path.to_owned());
+        return Err(FsError::NotText { side }.into());
+    };
+    let Some(new_text) = text(&after) else {
+        return Err(FsError::NotText { side: against }.into());
+    };
+    let mut out = BufWriter::with_capacity(CHUNK as usize, out);
+    unified(path, old_text, new_text, &mut out).map_err(|_closed| Stop::Closed)?;
+    Err(FsError::Different {
+        old: path.to_owned(),
+        new: against,
+    }
+    .into())
+}
+
 fn stat<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Write) -> Step {
     let path = target.path.as_str();
     let entry = found(pool, target)?;
@@ -427,6 +542,7 @@ fn put<P: Pool, R: Read>(
 ) -> Result<(), FsError> {
     let Some(mut stdin) = stdin else {
         return Err(FsError::NoStdin {
+            op: Op::Put,
             path: path.to_owned(),
         });
     };
@@ -443,6 +559,7 @@ fn put<P: Pool, R: Read>(
             Ok(read) => read,
             Err(error) => {
                 break Some(FsError::Stdin {
+                    op: Op::Put,
                     path: path.to_owned(),
                     error: error.to_string(),
                 });
@@ -500,17 +617,7 @@ fn checked<'a, P: Pool>(
             budget: Budget::Read,
         });
     }
-    let mut text = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    while (text.len() as u64) < size {
-        let left = size - text.len() as u64;
-        let want = u32::try_from(left.min(u64::from(CHUNK))).unwrap_or(CHUNK);
-        let chunk = pool.read_at(&file, path, text.len() as u64, want)?;
-        if chunk.is_empty() {
-            // Writing back less than the file held would cut it.
-            return Err(FsError::workspace(pool.op(), path, Failure::Io));
-        }
-        text.extend_from_slice(&chunk);
-    }
+    let text = whole(pool, &file, path, size)?;
     let places = needle.places(&text, all);
     Ok(match places.count() {
         0 => Err(Unedited::NotFound {

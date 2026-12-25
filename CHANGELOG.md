@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 - 2026-12-25
+
+### Added
+
+- `fs diff OLD NEW`, under `fs.read`, prints a unified diff of two text files, and `fs diff OLD -` compares a file with piped text. It exits as `diff` does: 0 the same, 1 different, 2 trouble. `git apply` accepts the output.
+
 ## 0.3.0 - 2026-12-24
 
 ### Added

@@ -1,22 +1,23 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "fs",
-  "description": "Files in the conversation's workspace: ls, cat, stat, du and df read it; put, edit, mkdir, rm and mv change it",
+  "description": "Files in the conversation's workspace: ls, cat, diff, stat, du and df read it; put, edit, mkdir, rm and mv change it",
   "capabilities": [
     {
       "id": "fs.read",
-      "description": "List, print, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call",
+      "description": "List, print, compare, describe and total files in the conversation's workspace, and show its usage; at most 16 MiB read per call",
       "effect": "read-only",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written.",
+        "description": "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written.",
         "properties": {
           "command": {
             "description": "The read commands.",
             "enum": [
               "ls",
               "cat",
+              "diff",
               "stat",
               "du",
               "df"
@@ -31,8 +32,26 @@
             "description": "ls only: show kind, size and modification time.",
             "type": "boolean"
           },
+          "new": {
+            "description": "diff only: the file with the new text, or - for piped stdin; a file called - is ./-.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old": {
+            "description": "diff only: the file with the old text.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "path": {
-            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by df.",
+            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [

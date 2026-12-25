@@ -7,7 +7,7 @@ that each land or keep the old bytes; a file past one 256 KiB host read round-tr
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
 conversations that don't see each other's files; ls, stat, du and df answering without the fs prefix
 as they do with it; fs edit changing one file, several, none when one of them can't be changed, and
-one near the 16 MiB limits; and a grant of fs.read alone refusing every write command.
+one near the 16 MiB limits; fs diff of two files and of piped text; and a grant of fs.read alone refusing every write command.
 
 The 0.128.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
 refuses an empty read, so that loss is an error the agent sees and never an emptied file. Each
@@ -342,6 +342,45 @@ def edits(broker):
     print(f"edits land whole, and one of {len(large)} bytes with {len(large) // 2} places fits")
 
 
+def diffs(broker):
+    """`fs diff` through the broker: two files, piped text, equal files, trouble, and large files."""
+    old, new = b"one\ntwo\nthree\n", b"one\n2\nthree\n"
+    hunk = b"--- a/old.txt\n+++ b/old.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n"
+    put(broker, "old.txt", old)
+    put(broker, "new.txt", new)
+
+    def diff(against, stdin=None):
+        stdout, response = broker.run(["diff", "old.txt", against], stdin)
+        result = invoked(response, "fs.read")
+        return stdout, status_of(result), message_of(result).strip()
+
+    said = diff("new.txt")
+    assert said == (hunk, 1, "fs diff: 'old.txt' and 'new.txt' differ"), said
+    # Lost stdin reads as empty text, which removes every line.
+    for _ in range(20):
+        said = diff("-", new)
+        if b"+0,0" not in said[0]:
+            break
+        RETRIES["count"] += 1
+    assert said == (hunk, 1, "fs diff: 'old.txt' and stdin differ"), said
+    said = diff("old.txt")
+    assert said == (b"", 0, ""), said
+    stdout, status, said = diff("nope.txt")
+    assert (stdout, status) == (b"", 2) and "'nope.txt': not-found" in said, said
+    print("diff: a file and piped text differ (1), equal files print nothing (0), a missing file (2)")
+    # One line in a hundred differs.
+    lines = [b"%063d\n" % line for line in range(6 * MIB // 64)]
+    put(broker, "old.txt", b"".join(lines))
+    lines[::100] = [b"x" + line[1:] for line in lines[::100]]
+    put(broker, "new.txt", b"".join(lines))
+    stdout, status, said = diff("new.txt")
+    changed = len(lines[::100])
+    assert status == 1 and stdout.count(b"\n+x") == changed, (status, said, len(stdout))
+    print(f"  two files of {6 * MIB} bytes with {changed} changed lines fit the default limits")
+    for path in ("old.txt", "new.txt"):
+        ok(broker, ["rm", path])
+
+
 def home_dir():
     temporary = tempfile.TemporaryDirectory(prefix="fs-broker-")
     home = pathlib.Path(temporary.name).resolve()
@@ -401,6 +440,7 @@ def main():
             print("ls, stat, du and df answer without the fs prefix as with it, refusals and help included")
             print("  " + ok(broker, ["ls", "-l"]).decode().rstrip().replace("\n", "\n  "))
             edits(broker)
+            diffs(broker)
 
         with Broker(home) as broker:
             same(ok(broker, ["cat", "report.md"]), b"final\n")

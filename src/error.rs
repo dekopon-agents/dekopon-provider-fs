@@ -4,7 +4,7 @@ use dekopon_provider_sdk::provider::workspace::{self, QuotaLimit, QuotaRefusal};
 use dekopon_provider_sdk::provider::{Code, Failure};
 
 use crate::edit::Places;
-use crate::input::shown;
+use crate::input::{Against, shown};
 use crate::pool::{CALL_LIMIT, READ_LIMIT, WRITE_LIMIT};
 
 const WORKSPACE: Code = Code::new("workspace").exiting(1);
@@ -13,12 +13,18 @@ const LIMIT: Code = Code::new("limit").exiting(1);
 const PATH: Code = Code::new("path").exiting(1);
 const EDIT: Code = Code::new("edit").exiting(1);
 const STDIN: Code = Code::new("stdin").exiting(1);
+const DIFFERENT: Code = Code::new("different").exiting(1);
+const NOT_TEXT: Code = Code::new("not-text");
+
+/// The status of every failure of `diff`: 1 says the files differ, as it does for diff(1).
+const DIFF_TROUBLE: u8 = 2;
 
 /// The command a failure belongs to; its name starts every message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
     Ls,
     Cat,
+    Diff,
     Stat,
     Du,
     Put,
@@ -33,6 +39,7 @@ impl Op {
         match self {
             Self::Ls => "ls",
             Self::Cat => "cat",
+            Self::Diff => "diff",
             Self::Stat => "stat",
             Self::Du => "du",
             Self::Put => "put",
@@ -89,16 +96,39 @@ pub enum FsError {
     EditTooLarge { budget: Budget },
     /// The command would make more workspace calls than one invocation may.
     TooManyCalls { op: Op, path: String },
-    /// `put` with nothing piped.
-    NoStdin { path: String },
+    /// `diff` printed what differs.
+    Different { old: String, new: Against },
+    /// The sides of a `diff` differ, and `side` is not text.
+    NotText { side: Against },
+    /// The two sides of a `diff` are together longer than one invocation may read.
+    DiffTooLarge { old: String, new: Against },
+    /// `put`, or `diff` with `-`, with nothing piped.
+    NoStdin { op: Op, path: String },
     /// `put` read no bytes. The broker can hand lost stdin to the guest as end of input, so an
     /// empty read never replaces a file.
     EmptyStdin { path: String },
     /// Reading piped stdin failed.
-    Stdin { path: String, error: String },
+    Stdin { op: Op, path: String, error: String },
 }
 
 impl FsError {
+    /// The command that failed.
+    const fn op(&self) -> Op {
+        match self {
+            Self::Workspace { op, .. }
+            | Self::DotDot { op, .. }
+            | Self::TooManyCalls { op, .. }
+            | Self::NoStdin { op, .. }
+            | Self::Stdin { op, .. } => *op,
+            Self::ReadTooLarge { .. } | Self::LinesStopped { .. } => Op::Cat,
+            Self::Different { .. } | Self::NotText { .. } | Self::DiffTooLarge { .. } => Op::Diff,
+            Self::NotAFilePath { .. } | Self::StdinTooLarge { .. } | Self::EmptyStdin { .. } => {
+                Op::Put
+            }
+            Self::Unedited { .. } | Self::EditTooLarge { .. } => Op::Edit,
+        }
+    }
+
     pub(crate) fn workspace(op: Op, path: &str, failure: workspace::Failure) -> Self {
         Self::Workspace {
             op,
@@ -266,9 +296,28 @@ impl fmt::Display for FsError {
                 op.name(),
                 shown(path)
             ),
-            Self::NoStdin { path } => write!(
+            Self::Different { old, new } => {
+                write!(f, "fs diff: '{}' and {new} differ", shown(old))
+            }
+            Self::NotText { side } => write!(
                 f,
-                "fs put: '{}': nothing is piped; fs put saves stdin, as in `cmd | fs put {}`",
+                "fs diff: {side} is not text (UTF-8 without NUL bytes), so its lines can't be shown; the two differ"
+            ),
+            Self::DiffTooLarge { old, new } => write!(
+                f,
+                "fs diff: '{}' and {new} are together longer than the {READ_LIMIT} bytes (16 MiB) one fs diff may read; compare a part of each, saved with fs cat FILE --lines A:B | fs put PART",
+                shown(old)
+            ),
+            Self::NoStdin { op: Op::Diff, path } => write!(
+                f,
+                "fs diff: '{}': nothing is piped; - is the piped text, as in `cmd | fs diff {} -`",
+                shown(path),
+                shown(path)
+            ),
+            Self::NoStdin { op, path } => write!(
+                f,
+                "fs {}: '{}': nothing is piped; fs put saves stdin, as in `cmd | fs put {}`",
+                op.name(),
                 shown(path),
                 shown(path)
             ),
@@ -277,18 +326,25 @@ impl fmt::Display for FsError {
                 "fs put: '{}': stdin was empty, so nothing was written; fs put never saves an empty file",
                 shown(path)
             ),
-            Self::Stdin { path, error } => write!(
-                f,
-                "fs put: '{}': reading stdin failed: {error}; nothing was written",
-                shown(path)
-            ),
+            Self::Stdin { op, path, error } => {
+                write!(
+                    f,
+                    "fs {}: '{}': reading stdin failed: {error}",
+                    op.name(),
+                    shown(path)
+                )?;
+                if *op == Op::Put {
+                    f.write_str("; nothing was written")?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
 impl Failure for FsError {
     fn code(&self) -> Code {
-        match self {
+        let code = match self {
             Self::Workspace {
                 failure: workspace::Failure::QuotaExceeded(_),
                 ..
@@ -299,9 +355,17 @@ impl Failure for FsError {
             | Self::LinesStopped { .. }
             | Self::StdinTooLarge { .. }
             | Self::EditTooLarge { .. }
+            | Self::DiffTooLarge { .. }
             | Self::TooManyCalls { .. } => LIMIT,
             Self::Unedited { .. } => EDIT,
             Self::NoStdin { .. } | Self::EmptyStdin { .. } | Self::Stdin { .. } => STDIN,
+            Self::NotText { .. } => NOT_TEXT,
+            Self::Different { .. } => return DIFFERENT,
+        };
+        if self.op() == Op::Diff {
+            code.exiting(DIFF_TROUBLE)
+        } else {
+            code
         }
     }
 }

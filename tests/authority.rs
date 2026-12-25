@@ -113,7 +113,7 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
     }
     assert_eq!(
         manifest.capabilities[0].input_schema["properties"]["command"]["enum"],
-        json!(["ls", "cat", "stat", "du", "df"])
+        json!(["ls", "cat", "diff", "stat", "du", "df"])
     );
     assert_eq!(
         manifest.capabilities[1].input_schema["properties"]["command"]["enum"],
@@ -183,6 +183,54 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
     }
     let read = serde_json::from_value::<ReadInput>(json!({"command": "df", "directory": true}));
     assert_eq!(read.unwrap_err().to_string(), "df does not take directory");
+    for (input, said) in [
+        (
+            json!({"command": "diff", "path": "a", "old": "-"}),
+            "diff does not take path; diff needs new; diff needs a file in old; only new can be -",
+        ),
+        (
+            json!({"command": "cat", "path": "a", "old": "a", "new": "-"}),
+            "cat does not take old; cat does not take new",
+        ),
+    ] {
+        let refused = serde_json::from_value::<ReadInput>(input.clone()).unwrap_err();
+        assert_eq!(refused.to_string(), said);
+        let ran = call(&workspace, StorageAccess::ReadOnly, "fs.read", &input, None);
+        assert_eq!(ran.status, 2, "{}", ran.stderr);
+    }
+}
+
+#[test]
+fn a_diff_with_piped_text_shows_the_change_under_fs_read_alone_and_saves_nothing() {
+    let workspace = Workspace::new().unwrap();
+    let saved = typed(&workspace, &["put", "f"], Some(b"a\nkeep\n"));
+    assert_eq!(saved.0, 0, "{}", saved.1);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = provider::command::<FsProvider>(&["diff", "f", "-"].map(str::to_owned), true)
+    else {
+        panic!("a proposal")
+    };
+    let diff = |stdin| {
+        call(
+            &workspace,
+            StorageAccess::ReadOnly,
+            capability.as_str(),
+            &input,
+            Some(stdin),
+        )
+    };
+    let ran = diff(b"b\nkeep\n");
+    assert_eq!(
+        String::from_utf8(ran.stdout).unwrap(),
+        "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n keep\n"
+    );
+    assert_eq!(ran.stderr, "fs diff: 'f' and stdin differ\n");
+    assert_eq!(ran.status, 1);
+    let same = diff(b"a\nkeep\n");
+    assert_eq!((same.status, same.stderr.as_str()), (0, ""));
+    assert!(same.stdout.is_empty());
+    assert_eq!(cat(&workspace, "f").stdout, b"a\nkeep\n");
 }
 
 #[test]

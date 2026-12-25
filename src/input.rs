@@ -16,6 +16,8 @@ pub enum ReadInput {
     },
     /// Print a file, whole or a slice.
     Cat { path: String, slice: Option<Slice> },
+    /// Print a unified diff that turns the file `old` into `new`.
+    Diff { old: String, new: Against },
     /// Print an entry's kind, size and modification time.
     Stat { path: String },
     /// Total the bytes, files and directories under a path; the root when absent.
@@ -24,12 +26,49 @@ pub enum ReadInput {
     Df,
 }
 
+/// What `diff` compares a file with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Against {
+    /// Piped stdin, spelled `-`.
+    Stdin,
+    File(String),
+}
+
+impl From<String> for Against {
+    fn from(raw: String) -> Self {
+        if raw == "-" {
+            Self::Stdin
+        } else {
+            Self::File(raw)
+        }
+    }
+}
+
+impl From<Against> for String {
+    fn from(against: Against) -> Self {
+        match against {
+            Against::Stdin => "-".to_owned(),
+            Against::File(path) => path,
+        }
+    }
+}
+
+impl std::fmt::Display for Against {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdin => f.write_str("stdin"),
+            Self::File(path) => write!(f, "'{}'", shown(path)),
+        }
+    }
+}
+
 /// The read commands.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReadCommand {
     Ls,
     Cat,
+    Diff,
     Stat,
     Du,
     Df,
@@ -39,11 +78,11 @@ pub enum ReadCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written."
+    description = "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written."
 )]
 pub struct ReadArgs {
     pub command: ReadCommand,
-    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by df.
+    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub path: Option<String>,
@@ -56,6 +95,14 @@ pub struct ReadArgs {
     /// cat only: the bytes or lines to print; the whole file when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<Slice>,
+    /// diff only: the file with the old text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub old: Option<String>,
+    /// diff only: the file with the new text, or - for piped stdin; a file called - is ./-.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub new: Option<String>,
 }
 
 /// The part of a file `cat` prints.
@@ -231,6 +278,7 @@ impl TryFrom<ReadArgs> for ReadInput {
         let name = match command {
             ReadCommand::Ls => "ls",
             ReadCommand::Cat => "cat",
+            ReadCommand::Diff => "diff",
             ReadCommand::Stat => "stat",
             ReadCommand::Du => "du",
             ReadCommand::Df => "df",
@@ -246,6 +294,13 @@ impl TryFrom<ReadArgs> for ReadInput {
         if command != ReadCommand::Cat {
             check.unused("slice", args.slice.is_some());
         }
+        if command != ReadCommand::Diff {
+            check.unused("old", args.old.is_some());
+            check.unused("new", args.new.is_some());
+        }
+        if matches!(command, ReadCommand::Diff | ReadCommand::Df) {
+            check.unused("path", args.path.is_some());
+        }
         let input = match command {
             ReadCommand::Ls => Some(Self::Ls {
                 path: args.path,
@@ -256,14 +311,24 @@ impl TryFrom<ReadArgs> for ReadInput {
                 path,
                 slice: args.slice,
             }),
+            ReadCommand::Diff => {
+                let old = check.needed("old", args.old);
+                let new = check.needed("new", args.new);
+                if old.as_deref() == Some("-") {
+                    check
+                        .faults
+                        .push("diff needs a file in old; only new can be -".to_owned());
+                }
+                old.zip(new).map(|(old, new)| Self::Diff {
+                    old,
+                    new: new.into(),
+                })
+            }
             ReadCommand::Stat => check
                 .needed("path", args.path)
                 .map(|path| Self::Stat { path }),
             ReadCommand::Du => Some(Self::Du { path: args.path }),
-            ReadCommand::Df => {
-                check.unused("path", args.path.is_some());
-                Some(Self::Df)
-            }
+            ReadCommand::Df => Some(Self::Df),
         };
         check.done(input)
     }
@@ -277,6 +342,8 @@ impl From<ReadInput> for ReadArgs {
             long: false,
             directory: false,
             slice: None,
+            old: None,
+            new: None,
         };
         match input {
             ReadInput::Ls {
@@ -291,6 +358,11 @@ impl From<ReadInput> for ReadArgs {
             ReadInput::Cat { path, slice } => Self {
                 slice,
                 ..bare(ReadCommand::Cat, Some(path))
+            },
+            ReadInput::Diff { old, new } => Self {
+                old: Some(old),
+                new: Some(new.into()),
+                ..bare(ReadCommand::Diff, None)
             },
             ReadInput::Stat { path } => bare(ReadCommand::Stat, Some(path)),
             ReadInput::Du { path } => bare(ReadCommand::Du, path),
