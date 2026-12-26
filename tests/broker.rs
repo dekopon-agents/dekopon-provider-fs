@@ -246,6 +246,10 @@ fn help_says_what_each_command_does_and_its_limits() {
     assert!(top.contains("fs.read") && top.contains("fs.write"), "{top}");
     assert!(top.contains("16 MiB"), "{top}");
     assert!(
+        top.contains("gh pr diff 42 -R OWNER/REPO | fs put pr.diff"),
+        "{top}"
+    );
+    assert!(
         top.contains(
             "fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'"
         ),

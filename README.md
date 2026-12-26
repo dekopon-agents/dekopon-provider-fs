@@ -5,7 +5,7 @@
 An agent saves a diff, a data file or a script once, changes part of it in place, and reads it back in later turns, whole or a slice at a time:
 
 ```sh
-gh pr diff 42 | fs put pr.diff
+gh pr diff 42 -R OWNER/REPO | fs put pr.diff
 fs cat pr.diff --lines 120:180
 fs cat scripts/stats.py | python -
 fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'

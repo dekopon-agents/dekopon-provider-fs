@@ -22,7 +22,7 @@ fn long_help() -> Arg {
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
