@@ -7,14 +7,15 @@ use std::io::Cursor;
 use std::process::{Command, Stdio};
 
 use dekopon_fs_provider::{
-    Against, CHUNK, FsError, Pool, READ_LIMIT, ReadInput, Replacement, Slice, WRITE_LIMIT,
-    WriteInput, read, write,
+    Against, CHUNK, FsError, FsProvider, Pool, READ_LIMIT, ReadInput, Replacement, Slice,
+    WRITE_LIMIT, WriteInput, read, write,
 };
-use dekopon_provider_sdk::provider::Failure as _;
+use dekopon_provider_sdk::CommandRunOutcome;
 use dekopon_provider_sdk::provider::workspace::{
     DirEntry, EntryKind, EntryStat, Expect, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
     StorageError,
 };
+use dekopon_provider_sdk::provider::{self, Failure as _};
 
 const PAGE: usize = 2;
 const MTIME: u64 = 1_765_708_200_000; // 2025-12-14T10:30:00Z
@@ -374,6 +375,17 @@ fn text(pool: &Tree, input: ReadInput) -> String {
     String::from_utf8(run(pool, input).expect("read succeeds")).unwrap()
 }
 
+/// What a read command prints, from the words the agent types after `fs`.
+fn typed(pool: &Tree, words: &[&str]) -> String {
+    let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    match provider::command::<FsProvider>(&argv, false) {
+        CommandRunOutcome::Proposed { input, .. } => {
+            text(pool, serde_json::from_value(input).unwrap())
+        }
+        other => panic!("{words:?}: {other:?}"),
+    }
+}
+
 fn cat(path: &str, slice: Option<Slice>) -> ReadInput {
     ReadInput::Cat {
         path: path.to_owned(),
@@ -574,6 +586,7 @@ fn errors_name_the_path_and_the_workspace_failure() {
         ReadInput::Ls {
             path: Some("gone".into()),
             long: false,
+            human: false,
             directory: false,
         },
     )
@@ -701,6 +714,7 @@ fn a_path_spelled_as_a_directory_must_be_one() {
         read(ReadInput::Ls {
             path: Some("archive/.".into()),
             long: false,
+            human: false,
             directory: false,
         }),
         "fs ls: 'archive/.': not-a-directory"
@@ -993,6 +1007,7 @@ fn ls_pages_through_the_listing() {
             ReadInput::Ls {
                 path: None,
                 long: false,
+                human: false,
                 directory: false,
             }
         ),
@@ -1005,6 +1020,7 @@ fn ls_pages_through_the_listing() {
             ReadInput::Ls {
                 path: Some("scripts".into()),
                 long: false,
+                human: false,
                 directory: false,
             }
         ),
@@ -1016,6 +1032,7 @@ fn ls_pages_through_the_listing() {
             ReadInput::Ls {
                 path: Some("scripts/lib".into()),
                 long: true,
+                human: false,
                 directory: false,
             }
         ),
@@ -1027,6 +1044,7 @@ fn ls_pages_through_the_listing() {
             ReadInput::Ls {
                 path: Some("notes.md".into()),
                 long: true,
+                human: false,
                 directory: false,
             }
         ),
@@ -1047,14 +1065,21 @@ fn ls_pages_through_the_listing() {
 fn du_totals_a_tree_and_df_prints_the_pools_usage() {
     let pool = Tree::fixture();
     assert_eq!(
-        text(&pool, ReadInput::Du { path: None }),
+        text(
+            &pool,
+            ReadInput::Du {
+                path: None,
+                human: false
+            }
+        ),
         "path: /\nbytes: 35\nfiles: 4\ndirectories: 3\n"
     );
     assert_eq!(
         text(
             &pool,
             ReadInput::Du {
-                path: Some("scripts".into())
+                path: Some("scripts".into()),
+                human: false,
             }
         ),
         "path: scripts\nbytes: 22\nfiles: 3\ndirectories: 2\n"
@@ -1063,16 +1088,72 @@ fn du_totals_a_tree_and_df_prints_the_pools_usage() {
         text(
             &pool,
             ReadInput::Du {
-                path: Some("scripts/stats.py".into())
+                path: Some("scripts/stats.py".into()),
+                human: false,
             }
         ),
         "path: scripts/stats.py\nbytes: 9\nfiles: 1\ndirectories: 0\n"
     );
     let capped = Tree::fixture().capped(1000);
     assert_eq!(
-        text(&capped, ReadInput::Df),
+        text(&capped, ReadInput::Df { human: false }),
         "used: 35 bytes\ncap: 1000 bytes\nfiles: 7 of 100000\nmax file: 104857600 bytes\nheadroom: 965 bytes, set by pool-bytes\nbroker headroom: 42949672960 bytes\n"
     );
+}
+
+#[test]
+fn h_prints_sizes_as_gnu_does_and_without_it_every_byte_is_the_same() {
+    for (bytes, human) in [
+        (0, "0"),
+        (87, "87"),
+        (1023, "1023"),
+        (1024, "1.0K"),
+        (1500, "1.5K"),
+        (1_048_576, "1.0M"),
+        (20_000_000, "20M"),
+    ] {
+        let contents = vec![b'x'; bytes];
+        // The headroom is 1,500 bytes at every size.
+        let pool = Tree::new(&[("f", Some(&contents))]).capped(bytes as u64 + 1500);
+        for words in [["ls", "-lh"], ["ls", "-hl"], ["ls", "-lah"], ["ls", "-hAl"]] {
+            let line = format!("- {human:>12} 2025-12-14T10:30:00Z f\n");
+            assert_eq!(typed(&pool, &words), line, "{words:?}");
+            assert_eq!(typed(&pool, &[words[0], words[1], "f"]), line, "{words:?}");
+        }
+        assert_eq!(
+            typed(&pool, &["ls", "-l"]),
+            format!("- {bytes:>12} 2025-12-14T10:30:00Z f\n")
+        );
+        assert_eq!(typed(&pool, &["ls", "-h"]), "f\n");
+
+        let du = |size: &str| format!("path: /\nbytes: {size}\nfiles: 1\ndirectories: 0\n");
+        for words in [
+            &["du", "-h"][..],
+            &["du", "-sh"],
+            &["du", "-hs"],
+            &["du", "-s", "-h", "."],
+        ] {
+            assert_eq!(typed(&pool, words), du(human), "{words:?}");
+        }
+        for words in [["du", "."], ["du", "-s"]] {
+            assert_eq!(typed(&pool, &words), du(&bytes.to_string()), "{words:?}");
+        }
+
+        let df = typed(&pool, &["df", "-h"]);
+        assert!(df.starts_with(&format!("used: {human}\n")), "{df}");
+        assert!(
+            df.ends_with(
+                "files: 1 of 100000\nmax file: 100M\nheadroom: 1.5K, set by pool-bytes\nbroker headroom: 40G\n"
+            ),
+            "{df}"
+        );
+        let df = typed(&pool, &["df"]);
+        assert!(df.starts_with(&format!("used: {bytes} bytes\n")), "{df}");
+        assert!(
+            df.contains("headroom: 1500 bytes, set by pool-bytes\n"),
+            "{df}"
+        );
+    }
 }
 
 #[test]
@@ -1084,6 +1165,7 @@ fn ls_directory_prints_its_own_entry_and_reads_no_listing() {
             ReadInput::Ls {
                 path: path.map(str::to_owned),
                 long,
+                human: false,
                 directory: true,
             },
         )

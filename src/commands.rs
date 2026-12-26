@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Arg, ArgAction, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
 use crate::input::{
@@ -7,6 +7,15 @@ use crate::input::{
 use crate::{FsProvider, Read, Write};
 
 const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root, and a path with a .. component is refused.";
+
+/// `--help` alone, for the commands whose `-h` prints sizes as people read them.
+fn long_help() -> Arg {
+    Arg::new("help")
+        .long("help")
+        .action(ArgAction::Help)
+        .display_order(999)
+        .help("Print help")
+}
 
 #[derive(Parser)]
 #[command(
@@ -24,13 +33,18 @@ pub struct Fs {
 enum Command {
     /// List a directory; directories end in /
     #[command(
-        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC). -d prints the directory's own entry instead of what is in it. Names starting with a dot are always listed, so -a and -A change nothing.",
-        after_help = PATHS
+        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC). -lh prints those sizes as 1.4M or 312K, in units of 1024 and rounded up. -d prints the directory's own entry instead of what is in it. Names starting with a dot are always listed, so -a and -A change nothing.",
+        after_help = PATHS,
+        disable_help_flag = true,
+        arg = long_help()
     )]
     Ls {
         /// Show kind, size in bytes and modification time
         #[arg(short = 'l')]
         long: bool,
+        /// With -l, print sizes as 1.4M or 312K
+        #[arg(short = 'h')]
+        human: bool,
         /// Print the directory's own entry, not what is in it
         #[arg(short = 'd', long)]
         directory: bool,
@@ -76,18 +90,32 @@ enum Command {
     Stat { path: String },
     /// Total the bytes, files and directories under a path
     #[command(
-        long_about = "Total the bytes, files and directories under a path, the path itself not counted. One fs du makes at most 4,096 workspace calls, one per 1,024 entries of each directory.",
-        after_help = PATHS
+        long_about = "Total the bytes, files and directories under a path, the path itself not counted. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up. One fs du makes at most 4,096 workspace calls, one per 1,024 entries of each directory.",
+        after_help = PATHS,
+        disable_help_flag = true,
+        arg = long_help()
     )]
     Du {
+        /// Print the bytes as 1.4M or 312K
+        #[arg(short = 'h')]
+        human: bool,
+        /// Changes nothing: du prints one total already
+        #[arg(short = 's')]
+        summarize: bool,
         /// The workspace root when absent
         path: Option<String>,
     },
     /// Print the pool's usage, limits and headroom
     #[command(
-        long_about = "Print the workspace pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit sets it."
+        long_about = "Print the workspace pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit sets it. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up.",
+        disable_help_flag = true,
+        arg = long_help()
     )]
-    Df,
+    Df {
+        /// Print the bytes as 1.4M or 312K
+        #[arg(short = 'h')]
+        human: bool,
+    },
     /// Save piped stdin to a file
     #[command(
         long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one all at once, when fs put itself succeeds. As in Bash, a pipe whose earlier command failed still writes what arrived. To keep the old file when a command fails, save its output in a variable first: out=$(cmd) && printf '%s\\n' \"$out\" | fs put PATH. Its directory must exist (fs mkdir -p). Empty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB, its path counted; a quota refusal writes nothing and names the limit.",
@@ -183,6 +211,7 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
     match fs.command {
         Command::Ls {
             long,
+            human,
             directory,
             all: _,
             almost_all: _,
@@ -190,6 +219,7 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         } => read(ReadInput::Ls {
             path: path.map(checked).transpose()?,
             long,
+            human,
             directory,
         }),
         Command::Cat {
@@ -225,10 +255,15 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         Command::Stat { path } => read(ReadInput::Stat {
             path: checked(path)?,
         }),
-        Command::Du { path } => read(ReadInput::Du {
+        Command::Du {
+            human,
+            summarize: _,
+            path,
+        } => read(ReadInput::Du {
             path: path.map(checked).transpose()?,
+            human,
         }),
-        Command::Df => read(ReadInput::Df),
+        Command::Df { human } => read(ReadInput::Df { human }),
         Command::Put { path } if !stdin_piped => Err(Usage::new(format!(
             "fs put saves piped stdin: `cmd | fs put {path}`"
         ))),
