@@ -7,7 +7,7 @@ use dekopon_provider_sdk::provider::workspace::{
 use crate::diff::{text, unified};
 use crate::edit::{Needle, Places};
 use crate::error::{Budget, FsError, Op, Unedited, limit_name};
-use crate::format::{entry_line, time};
+use crate::format::{entry_line, size, time};
 use crate::input::{
     Against, DotDot, ReadInput, Replacement, Slice, WriteInput, names_directory, shown,
     workspace_path,
@@ -87,12 +87,13 @@ pub fn read<P: Pool, R: Read, W: Write>(
         ReadInput::Ls {
             path,
             long,
+            human,
             directory,
         } => {
             let pool = Counted::new(pool, Op::Ls);
             resolve(Op::Ls, path.as_deref().unwrap_or(""))
                 .map_err(Stop::from)
-                .and_then(|path| ls(&pool, &path, *long, *directory, out))
+                .and_then(|path| ls(&pool, &path, *long, *human, *directory, out))
         }
         ReadInput::Cat { path, slice } => {
             let pool = Counted::new(pool, Op::Cat);
@@ -110,13 +111,13 @@ pub fn read<P: Pool, R: Read, W: Write>(
                 .map_err(Stop::from)
                 .and_then(|path| stat(&pool, &path, out))
         }
-        ReadInput::Du { path } => {
+        ReadInput::Du { path, human } => {
             let pool = Counted::new(pool, Op::Du);
             resolve(Op::Du, path.as_deref().unwrap_or(""))
                 .map_err(Stop::from)
-                .and_then(|path| du(&pool, &path, out))
+                .and_then(|path| du(&pool, &path, *human, out))
         }
-        ReadInput::Df => df(pool, out),
+        ReadInput::Df { human } => df(pool, *human, out),
     };
     match step {
         Ok(()) | Err(Stop::Closed) => Ok(()),
@@ -249,19 +250,20 @@ fn ls<P: Pool>(
     pool: &Counted<'_, P>,
     target: &Target<'_>,
     long: bool,
+    human: bool,
     directory: bool,
     out: &mut impl Write,
 ) -> Step {
     let path = target.path.as_str();
     let entry = found(pool, target)?;
     if directory || matches!(entry.kind, EntryKind::File) {
-        return emit(out, entry_line(path, &entry, long).as_bytes());
+        return emit(out, entry_line(path, &entry, long, human).as_bytes());
     }
     let mut text = String::new();
     pool.pages(path, |page| {
         text.clear();
         for entry in &page.entries {
-            text.push_str(&entry_line(&entry.name, &entry.stat, long));
+            text.push_str(&entry_line(&entry.name, &entry.stat, long, human));
         }
         // A page is at most 1,024 lines; print it before asking for the next.
         emit(out, text.as_bytes())
@@ -459,7 +461,12 @@ fn stat<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Writ
     )
 }
 
-fn du<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Write) -> Step {
+fn du<P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &Target<'_>,
+    human: bool,
+    out: &mut impl Write,
+) -> Step {
     let path = target.path.as_str();
     let entry = found(pool, target)?;
     let (mut bytes, mut files, mut directories) = (0_u64, 0_u64, 0_u64);
@@ -496,27 +503,30 @@ fn du<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Write)
     emit(
         out,
         format!(
-            "path: {}\nbytes: {bytes}\nfiles: {files}\ndirectories: {directories}\n",
-            shown(path)
+            "path: {}\nbytes: {}\nfiles: {files}\ndirectories: {directories}\n",
+            shown(path),
+            size(bytes, human)
         )
         .as_bytes(),
     )
 }
 
-fn df<P: Pool>(pool: &P, out: &mut impl Write) -> Step {
+fn df<P: Pool>(pool: &P, human: bool, out: &mut impl Write) -> Step {
     let usage = pool.usage();
+    let unit = if human { "" } else { " bytes" };
+    let bytes = |count| format!("{}{unit}", size(count, human));
     emit(
         out,
         format!(
-            "used: {} bytes\ncap: {} bytes\nfiles: {} of {}\nmax file: {} bytes\nheadroom: {} bytes, set by {}\nbroker headroom: {} bytes\n",
-            usage.used_bytes,
-            usage.max_bytes,
+            "used: {}\ncap: {}\nfiles: {} of {}\nmax file: {}\nheadroom: {}, set by {}\nbroker headroom: {}\n",
+            bytes(usage.used_bytes),
+            bytes(usage.max_bytes),
             usage.files,
             usage.max_files,
-            usage.max_file_bytes,
-            usage.headroom_bytes,
+            bytes(usage.max_file_bytes),
+            bytes(usage.headroom_bytes),
             limit_name(usage.limiting),
-            usage.broker_headroom_bytes,
+            bytes(usage.broker_headroom_bytes),
         )
         .as_bytes(),
     )

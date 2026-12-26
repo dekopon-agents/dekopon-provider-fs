@@ -1,8 +1,8 @@
 use dekopon_provider_sdk::provider::workspace::{EntryKind, EntryStat};
 
 /// One `ls` line: the name, with `/` after a directory; `-l` puts kind, size and modification
-/// time before it.
-pub(crate) fn entry_line(name: &str, stat: &EntryStat, long: bool) -> String {
+/// time before it, and `human` prints that size as `human_size` does.
+pub(crate) fn entry_line(name: &str, stat: &EntryStat, long: bool, human: bool) -> String {
     let (kind, slash) = match stat.kind {
         EntryKind::File => ('-', ""),
         EntryKind::Directory => ('d', "/"),
@@ -10,11 +10,40 @@ pub(crate) fn entry_line(name: &str, stat: &EntryStat, long: bool) -> String {
     if long {
         format!(
             "{kind} {:>12} {} {name}{slash}\n",
-            stat.size,
+            size(stat.size, human),
             time(stat.modified_ms)
         )
     } else {
         format!("{name}{slash}\n")
+    }
+}
+
+/// A size in bytes: every digit, or with `human` as `human_size` prints it.
+pub(crate) fn size(bytes: u64, human: bool) -> String {
+    if human {
+        human_size(bytes)
+    } else {
+        bytes.to_string()
+    }
+}
+
+/// `1.4M`, `312K` or `87`, as GNU's `-h` prints sizes: units of 1024, rounded up, with one digit
+/// after the point below 10. What would round up to 1024 of a unit is `1.0` of the next.
+fn human_size(bytes: u64) -> String {
+    let bytes = u128::from(bytes);
+    let (mut unit, mut suffix) = (1, "");
+    for next in ["K", "M", "G", "T", "P", "E"] {
+        if bytes <= 1023 * unit {
+            break;
+        }
+        unit *= 1024;
+        suffix = next;
+    }
+    let tenths = (bytes * 10).div_ceil(unit);
+    if suffix.is_empty() || tenths >= 100 {
+        format!("{}{suffix}", bytes.div_ceil(unit))
+    } else {
+        format!("{}.{}{suffix}", tenths / 10, tenths % 10)
     }
 }
 
@@ -47,7 +76,26 @@ const fn civil(days: u64) -> (u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::time;
+    use super::{human_size, time};
+
+    // Each as `numfmt --to=iec --round=up` prints it.
+    #[test]
+    fn human_sizes_round_up_and_carry_into_the_next_unit() {
+        for (bytes, human) in [
+            (1025, "1.1K"),
+            (10_137, "9.9K"),
+            (10_138, "10K"),
+            (10_241, "11K"),
+            (1_047_552, "1023K"),
+            (1_047_553, "1.0M"),
+            (1_048_575, "1.0M"),
+            (1_048_577, "1.1M"),
+            (1 << 40, "1.0T"),
+            (u64::MAX, "16E"),
+        ] {
+            assert_eq!(human_size(bytes), human, "{bytes}");
+        }
+    }
 
     #[test]
     fn times_are_utc_calendar_dates() {

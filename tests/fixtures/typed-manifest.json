@@ -28,6 +28,10 @@
             "description": "ls only: show the directory itself, not what is in it.",
             "type": "boolean"
           },
+          "human": {
+            "description": "ls, du and df only: print sizes as 1.4M or 312K, in units of 1024 and rounded up.",
+            "type": "boolean"
+          },
           "long": {
             "description": "ls only: show kind, size and modification time.",
             "type": "boolean"

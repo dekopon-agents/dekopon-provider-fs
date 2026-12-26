@@ -54,20 +54,24 @@ The typed inputs are one closed object per capability, `command` naming the comm
 
 Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`), or 2 for `diff`. A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
-- **`fs ls [-l] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
+- **`fs ls [-l] [-h] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-h` with `-l` prints sizes as people read them (see below). `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
 - **`fs cat PATH --lines A:B`** prints lines A to B, counted from 1 as `sed -n 'A,Bp'` counts them: a last line without a newline is a line and is printed without one, `A:` runs to the end, B before A prints line A alone, and a range past the end prints what there is.
 - **`fs diff OLD NEW`** prints what differs between two text files as a unified diff, and `fs diff OLD -` compares with piped text (see below).
 - **`fs stat PATH`** prints path, kind, size and modification time.
-- **`fs du [PATH]`** totals bytes, files and directories under a path, the path itself not counted.
-- **`fs df`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom.
+- **`fs du [-s] [-h] [PATH]`** totals bytes, files and directories under a path, the path itself not counted. It counts the bytes in files, not disk blocks. `-h` prints the bytes as people read them. `-s` is accepted and changes nothing: `du` prints one total already.
+- **`fs df [-h]`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom. `-h` prints the bytes as people read them.
 - **`cmd | fs put PATH`** saves piped stdin to PATH, replacing any file there. Its directory must exist. Empty stdin is refused and writes nothing (see below).
 - **`fs edit FILE... --old TEXT --new TEXT [--all]`** replaces exact text in every file, or says why not and writes nothing (see below).
 - **`fs mkdir [-p] PATH`** makes a directory. `-p` makes missing parents and accepts a directory that exists.
 - **`fs rm PATH`** removes a file or an empty directory. A directory with entries is refused.
 - **`fs mv FROM TO`** moves an entry. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.
 
-`fs --help` and `fs COMMAND --help` say what each command does and its limits.
+`fs --help` and `fs COMMAND --help` say what each command does and its limits. `-h` is help too, except on `ls`, `du` and `df`.
+
+### How `-h` prints sizes
+
+`ls -lh`, `du -h` and `df -h` print sizes as GNU's `-h` does: `87`, `312K`, `1.4M`. Units are of 1024 bytes, and sizes are rounded up, with one digit after the point below 10. So 1,025 bytes are `1.1K`, and `df -h` can show slightly more headroom than there is. Without `-h` every size is exact.
 
 ### What `diff` prints
 

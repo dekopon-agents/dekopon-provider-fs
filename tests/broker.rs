@@ -78,6 +78,16 @@ fn read_commands_propose_fs_read() {
         assert_eq!(read(words), read(same), "{words:?}");
     }
     assert_eq!(
+        read(&["ls", "-lh", "x"]),
+        json!({"command": "ls", "path": "x", "long": true, "human": true})
+    );
+    assert_eq!(
+        read(&["du", "-sh", "x"]),
+        json!({"command": "du", "path": "x", "human": true})
+    );
+    assert_eq!(read(&["du", "-s"]), read(&["du"]));
+    assert_eq!(read(&["df", "-h"]), json!({"command": "df", "human": true}));
+    assert_eq!(
         read(&["ls", "-ld", "x"]),
         json!({"command": "ls", "path": "x", "long": true, "directory": true})
     );
@@ -294,6 +304,18 @@ fn help_says_what_each_command_does_and_its_limits() {
     let ls = help(&["ls", "--help"]);
     for flag in ["-l", "-d, --directory", "-a, --all", "-A, --almost-all"] {
         assert!(ls.contains(flag), "{flag}: {ls}");
+    }
+    for command in ["ls", "du", "df"] {
+        let page = help(&[command, "--help"]);
+        for text in ["  -h\n", "1.4M or 312K", "      --help\n"] {
+            assert!(page.contains(text), "{text}: {page}");
+        }
+    }
+    assert!(help(&["du", "--help"]).contains("  -s\n"));
+    for command in ["cat", "diff", "stat", "put", "edit", "mkdir", "rm", "mv"] {
+        let page = help(&[command, "-h"]);
+        assert!(page.contains("  -h, --help"), "{page}");
+        assert!(help(&[command, "--help"]).contains("  -h, --help"));
     }
     assert!(help(&["mkdir", "--help"]).contains("-p"));
     assert!(help(&["stat", "--help"]).contains("modification time"));

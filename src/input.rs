@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "ReadArgs", into = "ReadArgs")]
 pub enum ReadInput {
     /// List a directory, or name a file; the workspace root when `path` is absent. With
-    /// `directory`, name the directory itself.
+    /// `directory`, name the directory itself. `human` prints the sizes of `long` as `1.4M`.
     Ls {
         path: Option<String>,
         long: bool,
+        human: bool,
         directory: bool,
     },
     /// Print a file, whole or a slice.
@@ -21,9 +22,9 @@ pub enum ReadInput {
     /// Print an entry's kind, size and modification time.
     Stat { path: String },
     /// Total the bytes, files and directories under a path; the root when absent.
-    Du { path: Option<String> },
+    Du { path: Option<String>, human: bool },
     /// Print the pool's usage, limits and headroom.
-    Df,
+    Df { human: bool },
 }
 
 /// What `diff` compares a file with.
@@ -89,6 +90,9 @@ pub struct ReadArgs {
     /// ls only: show kind, size and modification time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long: bool,
+    /// ls, du and df only: print sizes as 1.4M or 312K, in units of 1024 and rounded up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human: bool,
     /// ls only: show the directory itself, not what is in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub directory: bool,
@@ -291,6 +295,9 @@ impl TryFrom<ReadArgs> for ReadInput {
             check.unused("long", args.long);
             check.unused("directory", args.directory);
         }
+        if !matches!(command, ReadCommand::Ls | ReadCommand::Du | ReadCommand::Df) {
+            check.unused("human", args.human);
+        }
         if command != ReadCommand::Cat {
             check.unused("slice", args.slice.is_some());
         }
@@ -305,6 +312,7 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Ls => Some(Self::Ls {
                 path: args.path,
                 long: args.long,
+                human: args.human,
                 directory: args.directory,
             }),
             ReadCommand::Cat => check.needed("path", args.path).map(|path| Self::Cat {
@@ -327,8 +335,11 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Stat => check
                 .needed("path", args.path)
                 .map(|path| Self::Stat { path }),
-            ReadCommand::Du => Some(Self::Du { path: args.path }),
-            ReadCommand::Df => Some(Self::Df),
+            ReadCommand::Du => Some(Self::Du {
+                path: args.path,
+                human: args.human,
+            }),
+            ReadCommand::Df => Some(Self::Df { human: args.human }),
         };
         check.done(input)
     }
@@ -340,6 +351,7 @@ impl From<ReadInput> for ReadArgs {
             command,
             path,
             long: false,
+            human: false,
             directory: false,
             slice: None,
             old: None,
@@ -349,9 +361,11 @@ impl From<ReadInput> for ReadArgs {
             ReadInput::Ls {
                 path,
                 long,
+                human,
                 directory,
             } => Self {
                 long,
+                human,
                 directory,
                 ..bare(ReadCommand::Ls, path)
             },
@@ -365,8 +379,14 @@ impl From<ReadInput> for ReadArgs {
                 ..bare(ReadCommand::Diff, None)
             },
             ReadInput::Stat { path } => bare(ReadCommand::Stat, Some(path)),
-            ReadInput::Du { path } => bare(ReadCommand::Du, path),
-            ReadInput::Df => bare(ReadCommand::Df, None),
+            ReadInput::Du { path, human } => Self {
+                human,
+                ..bare(ReadCommand::Du, path)
+            },
+            ReadInput::Df { human } => Self {
+                human,
+                ..bare(ReadCommand::Df, None)
+            },
         }
     }
 }

@@ -185,6 +185,18 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
     assert_eq!(read.unwrap_err().to_string(), "df does not take directory");
     for (input, said) in [
         (
+            json!({"command": "cat", "path": "a", "human": true}),
+            "cat does not take human",
+        ),
+        (
+            json!({"command": "diff", "old": "a", "new": "b", "human": true}),
+            "diff does not take human",
+        ),
+        (
+            json!({"command": "stat", "path": "a", "human": true}),
+            "stat does not take human",
+        ),
+        (
             json!({"command": "diff", "path": "a", "old": "-"}),
             "diff does not take path; diff needs new; diff needs a file in old; only new can be -",
         ),
