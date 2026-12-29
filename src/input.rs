@@ -15,6 +15,13 @@ pub enum ReadInput {
         human: bool,
         directory: bool,
     },
+    /// List files first, then directories, unless `directory` names each entry in order.
+    LsPaths {
+        paths: Vec<String>,
+        long: bool,
+        human: bool,
+        directory: bool,
+    },
     /// Print a file, whole or a slice.
     Cat { path: String, slice: Option<Slice> },
     /// Print a unified diff that turns the file `old` into `new`.
@@ -23,6 +30,8 @@ pub enum ReadInput {
     Stat { path: String },
     /// Total the bytes, files and directories under a path; the root when absent.
     Du { path: Option<String>, human: bool },
+    /// Print one total per path in the order given.
+    DuPaths { paths: Vec<String>, human: bool },
     /// Print the pool's usage, limits and headroom.
     Df { human: bool },
 }
@@ -83,10 +92,14 @@ pub enum ReadCommand {
 )]
 pub struct ReadArgs {
     pub command: ReadCommand,
-    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.
+    /// One entry. Required by cat and stat. With neither path nor paths, ls and du read the workspace root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub path: Option<String>,
+    /// ls and du only. Give paths in order instead of path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1), inner(length(min = 1, max = 4096)))]
+    pub paths: Option<Vec<String>>,
     /// ls only: show kind, size and modification time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long: bool,
@@ -318,12 +331,36 @@ impl TryFrom<ReadArgs> for ReadInput {
         if matches!(command, ReadCommand::Diff | ReadCommand::Df) {
             check.unused("path", args.path.is_some());
         }
+        if matches!(command, ReadCommand::Ls | ReadCommand::Du) {
+            if let Some(paths) = &args.paths {
+                if args.path.is_some() {
+                    check
+                        .faults
+                        .push(format!("{name} takes either path or paths"));
+                }
+                if paths.is_empty() {
+                    check
+                        .faults
+                        .push(format!("{name} needs at least one entry in paths"));
+                }
+            }
+        } else {
+            check.unused("paths", args.paths.is_some());
+        }
         let input = match command {
-            ReadCommand::Ls => Some(Self::Ls {
-                path: args.path,
-                long: args.long,
-                human: args.human,
-                directory: args.directory,
+            ReadCommand::Ls => Some(match args.paths {
+                Some(paths) => Self::LsPaths {
+                    paths,
+                    long: args.long,
+                    human: args.human,
+                    directory: args.directory,
+                },
+                None => Self::Ls {
+                    path: args.path,
+                    long: args.long,
+                    human: args.human,
+                    directory: args.directory,
+                },
             }),
             ReadCommand::Cat => check.needed("path", args.path).map(|path| Self::Cat {
                 path,
@@ -345,9 +382,15 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Stat => check
                 .needed("path", args.path)
                 .map(|path| Self::Stat { path }),
-            ReadCommand::Du => Some(Self::Du {
-                path: args.path,
-                human: args.human,
+            ReadCommand::Du => Some(match args.paths {
+                Some(paths) => Self::DuPaths {
+                    paths,
+                    human: args.human,
+                },
+                None => Self::Du {
+                    path: args.path,
+                    human: args.human,
+                },
             }),
             ReadCommand::Df => Some(Self::Df { human: args.human }),
         };
@@ -360,12 +403,24 @@ impl From<ReadInput> for ReadArgs {
         let bare = |command, path| Self {
             command,
             path,
+            paths: None,
             long: false,
             human: false,
             directory: false,
             slice: None,
             old: None,
             new: None,
+        };
+        // Keep the existing proposals for the workspace root and a single entry.
+        let entries = |command, mut paths: Vec<String>| {
+            if paths.len() <= 1 {
+                bare(command, paths.pop())
+            } else {
+                Self {
+                    paths: Some(paths),
+                    ..bare(command, None)
+                }
+            }
         };
         match input {
             ReadInput::Ls {
@@ -378,6 +433,17 @@ impl From<ReadInput> for ReadArgs {
                 human,
                 directory,
                 ..bare(ReadCommand::Ls, path)
+            },
+            ReadInput::LsPaths {
+                paths,
+                long,
+                human,
+                directory,
+            } => Self {
+                long,
+                human,
+                directory,
+                ..entries(ReadCommand::Ls, paths)
             },
             ReadInput::Cat { path, slice } => Self {
                 slice,
@@ -392,6 +458,10 @@ impl From<ReadInput> for ReadArgs {
             ReadInput::Du { path, human } => Self {
                 human,
                 ..bare(ReadCommand::Du, path)
+            },
+            ReadInput::DuPaths { paths, human } => Self {
+                human,
+                ..entries(ReadCommand::Du, paths)
             },
             ReadInput::Df { human } => Self {
                 human,

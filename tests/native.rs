@@ -414,13 +414,26 @@ fn text(pool: &Tree, input: ReadInput) -> String {
 
 /// What a read command prints, from the words the agent types after `fs`.
 fn typed(pool: &Tree, words: &[&str]) -> String {
+    text(pool, read_input(words))
+}
+
+fn read_input(words: &[&str]) -> ReadInput {
     let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     match provider::command::<FsProvider>(&argv, false) {
-        CommandRunOutcome::Proposed { input, .. } => {
-            text(pool, serde_json::from_value(input).unwrap())
-        }
+        CommandRunOutcome::Proposed { input, .. } => serde_json::from_value(input).unwrap(),
         other => panic!("{words:?}: {other:?}"),
     }
+}
+
+fn assert_read(pool: &Tree, words: &[&str], stdout: &str, status: u8, stderr: &str) {
+    let mut out = Vec::new();
+    let result = read(pool, &read_input(words), None::<&[u8]>, &mut out);
+    let (exit, said) = result.map_or_else(
+        |error| (error.code().status().get(), error.to_string()),
+        |()| (0, String::new()),
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), stdout, "{words:?}");
+    assert_eq!((exit, said.as_str()), (status, stderr), "{words:?}");
 }
 
 fn cat(path: &str, slice: Option<Slice>) -> ReadInput {
@@ -1149,6 +1162,149 @@ fn mkdir_makes_one_directory_or_with_parents_a_path() {
         through_file.to_string(),
         "fs mkdir: 'notes.md': not-a-directory"
     );
+}
+
+#[test]
+fn ls_several_paths_groups_files_then_directories_in_argument_order() {
+    let pool = Tree::fixture();
+    put(&pool, "scripts/.hidden", b"x").unwrap();
+    assert_read(
+        &pool,
+        &["ls", "scripts/lib/", "./scripts"],
+        "scripts/lib/:\na.py\nb.py\n\n./scripts:\n.hidden\nempty/\nlib/\nstats.py\n",
+        0,
+        "",
+    );
+    assert_read(
+        &pool,
+        &["ls", "scripts/lib", "notes.md"],
+        "notes.md\n\nscripts/lib:\na.py\nb.py\n",
+        0,
+        "",
+    );
+    assert_read(
+        &pool,
+        &[
+            "ls",
+            "scripts/empty",
+            "scripts/stats.py",
+            "notes.md",
+            "scripts/lib",
+        ],
+        "scripts/stats.py\nnotes.md\n\nscripts/empty:\n\nscripts/lib:\na.py\nb.py\n",
+        0,
+        "",
+    );
+    assert_read(
+        &pool,
+        &["ls", "scripts/lib", "nope", "scripts/empty"],
+        "scripts/lib:\na.py\nb.py\n\nscripts/empty:\n",
+        1,
+        "fs ls: 'nope': not-found: no such file or directory",
+    );
+    assert_read(
+        &pool,
+        &["ls", "nope", "scripts/empty", "notes.md/"],
+        "scripts/empty:\n",
+        1,
+        "fs ls: 'nope': not-found: no such file or directory\nfs ls: 'notes.md/': not-a-directory",
+    );
+}
+
+#[test]
+fn ls_several_paths_honors_directory_long_and_human() {
+    let pool = Tree::fixture();
+    assert_read(
+        &pool,
+        &["ls", "-d", "scripts/", "notes.md", "scripts/lib"],
+        "scripts/\nnotes.md\nscripts/lib/\n",
+        0,
+        "",
+    );
+    assert_eq!(pool.lists.get(), 0);
+    assert_read(
+        &pool,
+        &["ls", "-l", "scripts/lib", "notes.md"],
+        "-           13 2025-12-14T10:30:00Z notes.md\n\nscripts/lib:\n\
+         -            6 2025-12-14T10:30:00Z a.py\n\
+         -            7 2025-12-14T10:30:00Z b.py\n",
+        0,
+        "",
+    );
+    put(&pool, "big", &[0; 1025]).unwrap();
+    assert_read(
+        &pool,
+        &["ls", "-ldh", "scripts", "big"],
+        "d            0 2025-12-14T10:30:00Z scripts/\n-         1.1K 2025-12-14T10:30:00Z big\n",
+        0,
+        "",
+    );
+}
+
+#[test]
+fn du_several_paths_prints_each_total_even_around_a_missing_path() {
+    let pool = Tree::new(&[
+        ("a", None),
+        ("a/file", Some(&[0; 1025])),
+        ("b", Some(b"ok")),
+    ]);
+    let a = "path: a\nbytes: 1.1K\nfiles: 1\ndirectories: 0\n";
+    let b = "path: b\nbytes: 2\nfiles: 1\ndirectories: 0\n";
+    assert_read(&pool, &["du", "-sh", "a", "b"], &format!("{a}{b}"), 0, "");
+    assert_read(
+        &pool,
+        &["du", "-sh", "a", "nope", "b"],
+        &format!("{a}{b}"),
+        1,
+        "fs du: 'nope': not-found: no such file or directory",
+    );
+    assert_read(
+        &pool,
+        &["du", "-h", "b", "a", "b"],
+        &format!("{b}{a}{b}"),
+        0,
+        "",
+    );
+}
+
+#[test]
+fn several_paths_are_all_checked_before_reading() {
+    let pool = Tree::fixture();
+    for command in ["ls", "du"] {
+        let input = serde_json::from_value(serde_json::json!({
+            "command": command, "paths": ["scripts", "../a", "b/.."]
+        }))
+        .unwrap();
+        let error = run(&pool, input).unwrap_err();
+        assert_eq!(error.code().as_str(), "path");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "fs {command}: '../a', 'b/..': the paths have a .. component, which fs refuses"
+            )
+        );
+        assert_eq!((pool.stats.get(), pool.lists.get()), (0, 0));
+    }
+}
+
+#[test]
+fn several_paths_share_the_call_limit_and_stop_on_closed_stdout() {
+    for command in ["ls", "du"] {
+        let pool = Tree::fixture();
+        let input = read_input(&[command, "notes.md", "scripts"]);
+        read(&pool, &input, None::<&[u8]>, &mut Gone).unwrap();
+        assert_eq!((pool.stats.get(), pool.lists.get()), (1, 0));
+
+        let pool = Tree::fixture();
+        let input = serde_json::from_value(serde_json::json!({
+            "command": command, "paths": vec!["notes.md"; 4097]
+        }))
+        .unwrap();
+        let error = run(&pool, input).unwrap_err();
+        assert_eq!(error.code().as_str(), "limit");
+        assert!(error.to_string().contains("4096 workspace calls"));
+        assert_eq!(pool.stats.get(), 4096);
+    }
 }
 
 #[test]
