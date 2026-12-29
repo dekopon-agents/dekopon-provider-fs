@@ -22,7 +22,7 @@ fn long_help() -> Arg {
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB. File reads and writes use 256 KiB calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -152,12 +152,20 @@ enum Command {
         parents: bool,
         path: String,
     },
-    /// Remove a file or an empty directory
+    /// Remove a file, an empty directory or, with -r, a whole tree
     #[command(
-        long_about = "Remove a file or an empty directory, at once. A directory with entries is refused: remove them first. A PATH ending in / must be a directory.",
+        long_about = "Remove a file or an empty directory. Use fs rm -rf repo to remove a directory and everything in it, if it exists. A PATH ending in / must be a directory. The workspace root cannot be removed. Name an entry inside it.\n\nWith -r, the command removes the whole tree or nothing. One call lists up to 1,024 entries of one directory. If the tree needs more than 4,096 workspace calls or 16 MiB of paths, remove its subfolders first.",
         after_help = PATHS
     )]
-    Rm { path: String },
+    Rm {
+        /// Remove a directory and everything in it
+        #[arg(short, visible_short_alias = 'R', long)]
+        recursive: bool,
+        /// Succeed silently if PATH is missing
+        #[arg(short, long)]
+        force: bool,
+        path: String,
+    },
     /// Move or rename an entry
     #[command(
         long_about = "Move FROM to TO, at once. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced. A FROM or TO ending in / must be a directory, so a file there is never replaced.",
@@ -301,7 +309,13 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             path: checked(path)?,
             parents,
         }),
-        Command::Rm { path } => write(WriteInput::Rm {
+        Command::Rm {
+            path,
+            recursive,
+            force,
+        } => write(WriteInput::Rm {
+            recursive,
+            force,
             path: checked(path)?,
         }),
         Command::Mv { from, to } => {

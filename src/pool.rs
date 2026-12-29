@@ -1,7 +1,8 @@
 use std::cell::Cell;
 
 use dekopon_provider_sdk::provider::workspace::{
-    EntryStat, Expect, File, Listing, PoolUsage, StageFrom, StagedFile, StorageError,
+    EntryStat, Expect, File, Listing, Op as WorkspaceOp, PoolUsage, StageFrom, StagedFile,
+    StorageError,
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
 
@@ -37,6 +38,8 @@ pub trait Pool {
     fn discard(&self, file: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
+    /// One batch of operations to apply together when the invocation succeeds.
+    fn queue(&self, ops: &[WorkspaceOp]) -> Result<(), StorageError>;
     fn rename(&self, from: &str, to: &str) -> Result<(), StorageError>;
     fn usage(&self) -> PoolUsage;
 }
@@ -77,6 +80,9 @@ impl Pool for Storage<Workspace> {
     }
     fn remove(&self, path: &str) -> Result<(), StorageError> {
         Self::remove(self, path)
+    }
+    fn queue(&self, ops: &[WorkspaceOp]) -> Result<(), StorageError> {
+        Self::queue(self, ops)
     }
     fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
         Self::rename(self, from, to)
@@ -152,6 +158,31 @@ impl<'a, P: Pool> Counted<'a, P> {
         self.pool
             .stat(path)
             .map_err(|error| self.failed(path, error))
+    }
+
+    /// Like the SDK's queue_batched, but count the usage lookup and each batch against our limit.
+    pub(crate) fn queue_removals(&self, root: &str, paths: Vec<String>) -> Result<(), FsError> {
+        self.call(root)?;
+        let limit = self.pool.usage().max_call_bytes;
+        let queue = |ops: &[WorkspaceOp]| {
+            self.call(root)?;
+            self.pool.queue(ops).map_err(|error| {
+                FsError::workspace(self.op, error.path.trim_start_matches('/'), error.failure)
+            })
+        };
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for path in paths.into_iter().rev() {
+            let cost = path.len() as u64;
+            if bytes + cost > limit && !batch.is_empty() {
+                queue(&batch)?;
+                batch.clear();
+                bytes = 0;
+            }
+            batch.push(WorkspaceOp::remove_any(path));
+            bytes += cost;
+        }
+        queue(&batch)
     }
 
     /// Every page of a directory, one page at a time.

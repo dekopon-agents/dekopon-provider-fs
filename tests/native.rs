@@ -12,8 +12,8 @@ use dekopon_fs_provider::{
 };
 use dekopon_provider_sdk::CommandRunOutcome;
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Expect, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
-    StorageError,
+    DirEntry, EntryKind, EntryStat, Expect, Failure, Listing, Op as WorkspaceOp, PoolUsage,
+    QuotaLimit, QuotaRefusal, StorageError,
 };
 use dekopon_provider_sdk::provider::{self, Failure as _};
 
@@ -35,6 +35,8 @@ struct Tree {
     opened: Cell<usize>,
     stats: Cell<usize>,
     lists: Cell<usize>,
+    removals: RefCell<Vec<String>>,
+    max_call_bytes: u64,
     queue: RefCell<Vec<Commit>>,
 }
 
@@ -84,6 +86,8 @@ impl Tree {
             opened: Cell::new(0),
             stats: Cell::new(0),
             lists: Cell::new(0),
+            removals: RefCell::new(Vec::new()),
+            max_call_bytes: WRITE_LIMIT,
             queue: RefCell::new(Vec::new()),
         }
     }
@@ -107,6 +111,22 @@ impl Tree {
 
     /// Ends an invocation as the host does: its commits land if it succeeded, else none does.
     fn finish<T>(&self, result: Result<T, FsError>) -> Result<T, FsError> {
+        let removals = self.removals.take();
+        if result.is_ok() && !removals.is_empty() {
+            let before = self.nodes.borrow().clone();
+            for path in removals {
+                if let Err(error) = self.remove(&path)
+                    && !matches!(error.failure, Failure::NotFound)
+                {
+                    self.nodes.replace(before);
+                    return Err(FsError::Workspace {
+                        op: dekopon_fs_provider::Op::Rm,
+                        path,
+                        failure: error.failure,
+                    });
+                }
+            }
+        }
         for commit in self.queue.take() {
             if result.is_ok() {
                 self.nodes
@@ -145,7 +165,7 @@ impl Tree {
         }
     }
 
-    fn children(&self, key: &str) -> Vec<(String, Node)> {
+    fn children(&self, key: &str, cursor: Option<&str>) -> Vec<(String, Node)> {
         let prefix = if key.is_empty() {
             String::new()
         } else {
@@ -153,11 +173,14 @@ impl Tree {
         };
         self.nodes
             .borrow()
-            .iter()
+            .range(format!("{prefix}{}", cursor.unwrap_or(""))..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
             .filter_map(|(path, node)| {
                 let name = path.strip_prefix(&prefix)?;
-                (!name.is_empty() && !name.contains('/')).then(|| (name.to_owned(), node.clone()))
+                (Some(name) != cursor && !name.is_empty() && !name.contains('/'))
+                    .then(|| (name.to_owned(), node.clone()))
             })
+            .take(PAGE + 1)
             .collect()
     }
 
@@ -236,9 +259,8 @@ impl Pool for Tree {
             None => return Err(failed(dir, Failure::NotFound)),
         }
         let mut entries: Vec<DirEntry> = self
-            .children(&key)
+            .children(&key, cursor)
             .into_iter()
-            .filter(|(name, _)| cursor.is_none_or(|after| name.as_str() > after))
             .map(|(name, node)| DirEntry {
                 name,
                 stat: stat_of(&node),
@@ -317,13 +339,25 @@ impl Pool for Tree {
         let key = Self::key(path)?;
         match self.node(&key) {
             None => return Err(failed(path, Failure::NotFound)),
-            Some(Node::Dir) if !self.children(&key).is_empty() => {
+            Some(Node::Dir) if !self.children(&key, None).is_empty() => {
                 return Err(failed(path, Failure::NotEmpty));
             }
             Some(_) if key.is_empty() => return Err(failed(path, Failure::InvalidPath)),
             Some(_) => {}
         }
         self.nodes.borrow_mut().remove(&key);
+        Ok(())
+    }
+    fn queue(&self, ops: &[WorkspaceOp]) -> Result<(), StorageError> {
+        let mut bytes = 0;
+        for op in ops {
+            let WorkspaceOp::RemoveAny(path) = op else {
+                panic!("expected a removal")
+            };
+            bytes += path.len() as u64;
+            assert!(bytes <= self.max_call_bytes);
+            self.removals.borrow_mut().push(path.clone());
+        }
         Ok(())
     }
     fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
@@ -334,7 +368,7 @@ impl Pool for Tree {
         match (self.node(&to_key), &source) {
             (Some(Node::Dir), Node::File(_)) => return Err(failed(to, Failure::IsADirectory)),
             (Some(Node::File(_)), Node::Dir) => return Err(failed(to, Failure::NotADirectory)),
-            (Some(Node::Dir), Node::Dir) if !self.children(&to_key).is_empty() => {
+            (Some(Node::Dir), Node::Dir) if !self.children(&to_key, None).is_empty() => {
                 return Err(failed(to, Failure::NotEmpty));
             }
             _ => {}
@@ -363,7 +397,7 @@ impl Pool for Tree {
             max_file_bytes: 100 * 1024 * 1024,
             broker_headroom_bytes: 40 * 1024 * 1024 * 1024,
             headroom_bytes: cap - used,
-            max_call_bytes: 16 * 1024 * 1024,
+            max_call_bytes: self.max_call_bytes,
             limiting: QuotaLimit::PoolBytes,
         }
     }
@@ -683,7 +717,7 @@ fn a_path_spelled_as_a_directory_must_be_one() {
             },
         )
     };
-    let rm = |path: &str| changed(&pool, WriteInput::Rm { path: path.into() });
+    let rm = |path: &str| changed(&pool, remove(path, false, false));
     // A file named with a trailing / or /. is refused before anything changes.
     for (result, said) in [
         (
@@ -778,12 +812,7 @@ fn a_dot_dot_component_is_refused_before_anything_changes() {
         (mv("folder/a", "archive/.."), "fs mv: 'archive/..'"),
         (mv("archive/../d", "e"), "fs mv: 'archive/../d'"),
         (
-            changed(
-                &pool,
-                WriteInput::Rm {
-                    path: "archive/../b".into(),
-                },
-            ),
+            changed(&pool, remove("archive/../b", false, false)),
             "fs rm: 'archive/../b'",
         ),
         (
@@ -931,32 +960,153 @@ fn mv_replaces_an_existing_file_and_moves_into_a_directory() {
     );
 }
 
+fn remove(path: &str, recursive: bool, force: bool) -> WriteInput {
+    WriteInput::Rm {
+        path: path.into(),
+        recursive,
+        force,
+    }
+}
+
+#[test]
+fn rm_recursive_queues_the_whole_tree_and_leaves_its_neighbor() {
+    let mut pool = Tree::new(&[
+        ("repo", None),
+        ("repo/.git", None),
+        ("repo/.git/refs", None),
+        ("repo/.git/refs/main", Some(b"main")),
+        ("repo/.ignore", Some(b"ignored")),
+        ("repo/empty", None),
+        ("repo2", None),
+        ("repo2/file", Some(b"kept")),
+    ]);
+    pool.max_call_bytes = 24; // Several batches, all pending until success.
+    let before = pool.nodes.borrow().clone();
+    let input = remove("./repo/", true, false);
+    let queued = write(&pool, &input, None::<&[u8]>, &mut Vec::new());
+    assert_eq!(*pool.nodes.borrow(), before);
+    pool.finish(queued).unwrap();
+    assert_eq!(pool.nodes.borrow().len(), 2);
+    assert_eq!(pool.node("repo2"), Some(Node::Dir));
+    assert_eq!(pool.file("repo2/file").unwrap(), b"kept");
+    changed(&pool, remove("repo2/file", true, false)).unwrap();
+    assert!(pool.node("repo2/file").is_none());
+}
+
+#[test]
+fn rm_recursive_refuses_an_unlisted_child_without_removing_anything() {
+    let pool = Tree::fixture();
+    let input = remove("scripts", true, true);
+    let queued = write(&pool, &input, None::<&[u8]>, &mut Vec::new());
+    pool.nodes
+        .borrow_mut()
+        .insert("scripts/new".into(), Node::File(vec![1]));
+    let before = pool.nodes.borrow().clone();
+    assert!(matches!(
+        pool.finish(queued),
+        Err(FsError::Workspace {
+            failure: Failure::NotEmpty,
+            ..
+        })
+    ));
+    assert_eq!(*pool.nodes.borrow(), before);
+}
+
+#[test]
+fn rm_force_ignores_only_missing_paths_and_never_reads_the_root() {
+    let pool = Tree::fixture();
+    let before = pool.nodes.borrow().clone();
+    for recursive in [false, true] {
+        for path in [".", "/", "./"] {
+            let error = changed(&pool, remove(path, recursive, true)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "fs rm: cannot remove the workspace root; name what is in it instead"
+            );
+        }
+    }
+    let error = changed(&pool, remove("scripts/../notes.md", true, true)).unwrap_err();
+    assert!(error.to_string().contains(".. component"));
+    assert_eq!((pool.stats.get(), pool.lists.get()), (0, 0));
+    for recursive in [false, true] {
+        let error = changed(&pool, remove("missing", recursive, false)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "fs rm: 'missing': not-found: no such file or directory"
+        );
+        changed(&pool, remove("missing", recursive, true)).unwrap();
+        let error = changed(&pool, remove("notes.md/", recursive, true)).unwrap_err();
+        assert!(error.to_string().contains("not-a-directory"));
+    }
+    assert!(
+        changed(&pool, remove("scripts", false, true))
+            .unwrap_err()
+            .to_string()
+            .contains("not-empty")
+    );
+    assert_eq!(*pool.nodes.borrow(), before);
+}
+
+#[test]
+fn rm_recursive_stops_at_the_call_and_path_limits_without_removing_anything() {
+    let mut pool = Tree::new(&[("repo", None), ("repo/file", Some(b"keep"))]);
+    for index in 0..2728 {
+        let dir = format!("repo/d{index}");
+        pool.nodes.borrow_mut().insert(dir.clone(), Node::Dir);
+        pool.nodes
+            .borrow_mut()
+            .insert(format!("{dir}/f"), Node::File(vec![1]));
+    }
+    // 1 stat + 1365 pages + 2728 subdirectories + 1 usage leaves one call for the queue.
+    let before = pool.nodes.borrow().clone();
+    pool.max_call_bytes = 32 * 1024;
+    let error = changed(&pool, remove("repo", true, true)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "fs rm: 'repo': this would take more than the 4096 workspace calls one fs command may make; nothing was removed; remove its subfolders first"
+    );
+    assert_eq!(*pool.nodes.borrow(), before);
+    pool.max_call_bytes = WRITE_LIMIT;
+    changed(&pool, remove("repo", true, false)).unwrap();
+    assert!(pool.nodes.borrow().is_empty());
+
+    // 3128 bytes for the directory, 5353 paths of 3133 bytes and 3139 bytes left.
+    let dir = "long/".repeat(625) + "dir";
+    let pool = Tree::new(&[(&dir, None)]);
+    for index in 0..5353 {
+        pool.nodes
+            .borrow_mut()
+            .insert(format!("{dir}/{index:04}"), Node::File(vec![1]));
+    }
+    let last = format!("{dir}/0123456789");
+    let over = format!("{last}x");
+    pool.nodes
+        .borrow_mut()
+        .insert(over.clone(), Node::File(vec![2]));
+    let before = pool.nodes.borrow().clone();
+    let error = changed(&pool, remove(&dir, true, false)).unwrap_err();
+    assert!(error.to_string().ends_with("16777216 bytes (16 MiB) one fs rm may write; nothing was removed; remove its subfolders first"));
+    assert_eq!(*pool.nodes.borrow(), before);
+    let file = pool.nodes.borrow_mut().remove(&over).unwrap();
+    pool.nodes.borrow_mut().insert(last, file);
+    changed(&pool, remove(&dir, true, false)).unwrap();
+    assert!(pool.nodes.borrow().is_empty());
+}
+
 #[test]
 fn rm_removes_files_and_empty_directories_and_refuses_the_rest() {
     let pool = Tree::fixture();
-    let full = changed(
-        &pool,
-        WriteInput::Rm {
-            path: "scripts/lib".into(),
-        },
-    )
-    .unwrap_err();
+    let full = changed(&pool, remove("scripts/lib", false, false)).unwrap_err();
     assert_eq!(
         full.to_string(),
-        "fs rm: 'scripts/lib': not-empty: fs rm removes a file or an empty directory"
+        "fs rm: 'scripts/lib': not-empty: add -r to remove it and everything in it"
     );
     assert!(pool.file("scripts/lib/a.py").is_some());
     for path in ["scripts/lib/a.py", "scripts/lib/b.py", "scripts/lib"] {
-        changed(&pool, WriteInput::Rm { path: path.into() }).unwrap();
+        changed(&pool, remove(path, false, false)).unwrap();
     }
     assert!(pool.node("scripts/lib").is_none());
-    let gone = changed(
-        &pool,
-        WriteInput::Rm {
-            path: "scripts/lib".into(),
-        },
-    )
-    .unwrap_err();
+    let gone = changed(&pool, remove("scripts/lib", false, false)).unwrap_err();
     assert!(gone.to_string().contains("not-found"), "{gone}");
 }
 

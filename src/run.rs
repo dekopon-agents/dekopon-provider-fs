@@ -193,16 +193,13 @@ pub fn write<P: Pool, R: Read, W: Write>(
             let pool = Counted::new(pool, Op::Mkdir);
             mkdir(&pool, &resolve(Op::Mkdir, path)?.path, *parents)
         }
-        WriteInput::Rm { path } => {
+        WriteInput::Rm {
+            path,
+            recursive,
+            force,
+        } => {
             let pool = Counted::new(pool, Op::Rm);
-            let target = resolve(Op::Rm, path)?;
-            if target.dir {
-                kind_checked(&pool, &target)?;
-            }
-            pool.call(&target.path)?;
-            pool.pool
-                .remove(&target.path)
-                .map_err(|error| pool.failed(&target.path, error))
+            rm(&pool, &resolve(Op::Rm, path)?, *recursive, *force)
         }
         WriteInput::Mv { from, to } => {
             let pool = Counted::new(pool, Op::Mv);
@@ -826,6 +823,66 @@ fn mkdir<P: Pool>(pool: &Counted<'_, P>, path: &str, parents: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+fn rm<P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &Target<'_>,
+    recursive: bool,
+    force: bool,
+) -> Result<(), FsError> {
+    let path = target.path.as_str();
+    if path.is_empty() {
+        return Err(FsError::RemoveRoot);
+    }
+    if !recursive {
+        if target.dir {
+            kind_checked(pool, target)?;
+        }
+        pool.call(path)?;
+        return match pool.pool.remove(path) {
+            Err(StorageError {
+                failure: Failure::NotFound,
+                ..
+            }) if force => Ok(()),
+            result => result.map_err(|error| pool.failed(path, error)),
+        };
+    }
+
+    // remove_any accepts an absent entry. Check the operand before walking the tree.
+    let entry = match found(pool, target) {
+        Err(FsError::Workspace {
+            failure: Failure::NotFound,
+            ..
+        }) if force => return Ok(()),
+        result => result?,
+    };
+    // Record parents before children, then queue in reverse order.
+    let mut paths = vec![path.to_owned()];
+    let mut bytes = path.len() as u64;
+    let mut pending = Vec::new();
+    if matches!(entry.kind, EntryKind::Directory) {
+        pending.push(path.to_owned());
+    }
+    while let Some(dir) = pending.pop() {
+        pool.pages(&dir, |page| -> Result<(), FsError> {
+            for entry in page.entries {
+                let child = format!("{dir}/{}", entry.name);
+                bytes += child.len() as u64;
+                if bytes > WRITE_LIMIT {
+                    return Err(FsError::RemovalTooLarge {
+                        path: path.to_owned(),
+                    });
+                }
+                if matches!(entry.stat.kind, EntryKind::Directory) {
+                    pending.push(child.clone());
+                }
+                paths.push(child);
+            }
+            Ok(())
+        })?;
+    }
+    pool.queue_removals(path, paths)
 }
 
 fn mv<P: Pool>(pool: &Counted<'_, P>, from: &Target<'_>, to: &Target<'_>) -> Result<(), FsError> {
