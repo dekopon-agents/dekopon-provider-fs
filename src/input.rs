@@ -17,6 +17,13 @@ pub enum ReadInput {
         human: bool,
         directory: bool,
     },
+    /// List files first, then directories, unless `directory` names each entry in order.
+    LsPaths {
+        paths: Vec<String>,
+        long: bool,
+        human: bool,
+        directory: bool,
+    },
     /// Print a file, whole or a slice.
     Cat { path: String, slice: Option<Slice> },
     /// Print a unified diff that turns the file `old` into `new`.
@@ -25,6 +32,8 @@ pub enum ReadInput {
     Stat { path: String },
     /// Total the bytes, files and directories under a path; the root when absent.
     Du { path: Option<String>, human: bool },
+    /// Print one total per path in the order given.
+    DuPaths { paths: Vec<String>, human: bool },
     /// Print the pool's usage, limits and headroom.
     Df { human: bool },
     /// List matching entries under each path, starting at . when no path is given.
@@ -91,13 +100,13 @@ pub enum ReadCommand {
 )]
 pub struct ReadArgs {
     pub command: ReadCommand,
-    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff, df and find.
+    /// One entry. Required by cat and stat. With neither path nor paths, ls and du read the workspace root. Unused by diff, df and find.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub path: Option<String>,
-    /// find only: starting paths as typed, defaulting to a single dot.
+    /// For ls and du, give paths in order instead of path. For find, give starting paths as typed, defaulting to a single dot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(inner(length(min = 1, max = 4096)))]
+    #[schemars(length(min = 1), inner(length(min = 1, max = 4096)))]
     pub paths: Option<Vec<String>>,
     /// find only: adjacent terms are ANDed before OR. Without print, print every match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,8 +170,12 @@ pub enum WriteInput {
     },
     /// Make a directory; with `parents`, make missing parents too and accept one that exists.
     Mkdir { path: String, parents: bool },
-    /// Remove a file or an empty directory.
-    Rm { path: String },
+    /// Remove a file or directory, including its contents with `recursive`.
+    Rm {
+        path: String,
+        recursive: bool,
+        force: bool,
+    },
     /// Move an entry; into `to` when `to` is a directory, else replacing a file at `to`.
     Mv { from: String, to: String },
 }
@@ -216,7 +229,7 @@ pub enum WriteCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry."
+    description = "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or directory (a whole tree with recursive), mv moves an entry."
 )]
 pub struct WriteArgs {
     pub command: WriteCommand,
@@ -241,6 +254,12 @@ pub struct WriteArgs {
     /// mkdir only: make missing parents too, and accept a directory that exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parents: bool,
+    /// rm only: remove a directory and everything in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+    /// rm only: succeed silently if the path is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
     /// mv only: the entry to move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
@@ -321,22 +340,45 @@ impl TryFrom<ReadArgs> for ReadInput {
             check.unused("old", args.old.is_some());
             check.unused("new", args.new.is_some());
         }
-        if command != ReadCommand::Find {
-            check.unused("paths", args.paths.is_some());
-            check.unused("expression", args.expression.is_some());
-        }
         if matches!(
             command,
             ReadCommand::Diff | ReadCommand::Df | ReadCommand::Find
         ) {
             check.unused("path", args.path.is_some());
         }
+        if matches!(command, ReadCommand::Ls | ReadCommand::Du) {
+            if let Some(paths) = &args.paths {
+                if args.path.is_some() {
+                    check
+                        .faults
+                        .push(format!("{name} takes either path or paths"));
+                }
+                if paths.is_empty() {
+                    check
+                        .faults
+                        .push(format!("{name} needs at least one entry in paths"));
+                }
+            }
+        } else if command != ReadCommand::Find {
+            check.unused("paths", args.paths.is_some());
+        }
+        if command != ReadCommand::Find {
+            check.unused("expression", args.expression.is_some());
+        }
         let input = match command {
-            ReadCommand::Ls => Some(Self::Ls {
-                path: args.path,
-                long: args.long,
-                human: args.human,
-                directory: args.directory,
+            ReadCommand::Ls => Some(match args.paths {
+                Some(paths) => Self::LsPaths {
+                    paths,
+                    long: args.long,
+                    human: args.human,
+                    directory: args.directory,
+                },
+                None => Self::Ls {
+                    path: args.path,
+                    long: args.long,
+                    human: args.human,
+                    directory: args.directory,
+                },
             }),
             ReadCommand::Cat => check.needed("path", args.path).map(|path| Self::Cat {
                 path,
@@ -358,9 +400,15 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Stat => check
                 .needed("path", args.path)
                 .map(|path| Self::Stat { path }),
-            ReadCommand::Du => Some(Self::Du {
-                path: args.path,
-                human: args.human,
+            ReadCommand::Du => Some(match args.paths {
+                Some(paths) => Self::DuPaths {
+                    paths,
+                    human: args.human,
+                },
+                None => Self::Du {
+                    path: args.path,
+                    human: args.human,
+                },
             }),
             ReadCommand::Df => Some(Self::Df { human: args.human }),
             ReadCommand::Find => {
@@ -392,6 +440,17 @@ impl From<ReadInput> for ReadArgs {
             old: None,
             new: None,
         };
+        // Keep the existing proposals for the workspace root and a single entry.
+        let entries = |command, mut paths: Vec<String>| {
+            if paths.len() <= 1 {
+                bare(command, paths.pop())
+            } else {
+                Self {
+                    paths: Some(paths),
+                    ..bare(command, None)
+                }
+            }
+        };
         match input {
             ReadInput::Ls {
                 path,
@@ -403,6 +462,17 @@ impl From<ReadInput> for ReadArgs {
                 human,
                 directory,
                 ..bare(ReadCommand::Ls, path)
+            },
+            ReadInput::LsPaths {
+                paths,
+                long,
+                human,
+                directory,
+            } => Self {
+                long,
+                human,
+                directory,
+                ..entries(ReadCommand::Ls, paths)
             },
             ReadInput::Cat { path, slice } => Self {
                 slice,
@@ -417,6 +487,10 @@ impl From<ReadInput> for ReadArgs {
             ReadInput::Du { path, human } => Self {
                 human,
                 ..bare(ReadCommand::Du, path)
+            },
+            ReadInput::DuPaths { paths, human } => Self {
+                human,
+                ..entries(ReadCommand::Du, paths)
             },
             ReadInput::Find { paths, expression } => Self {
                 paths: (!paths.is_empty()).then_some(paths),
@@ -449,6 +523,10 @@ impl TryFrom<WriteArgs> for WriteInput {
         };
         if command != WriteCommand::Mkdir {
             check.unused("parents", args.parents);
+        }
+        if command != WriteCommand::Rm {
+            check.unused("recursive", args.recursive);
+            check.unused("force", args.force);
         }
         if command != WriteCommand::Edit {
             check.unused("paths", !args.paths.is_empty());
@@ -496,9 +574,11 @@ impl TryFrom<WriteArgs> for WriteInput {
                 path,
                 parents: args.parents,
             }),
-            WriteCommand::Rm => check
-                .needed("path", args.path)
-                .map(|path| Self::Rm { path }),
+            WriteCommand::Rm => check.needed("path", args.path).map(|path| Self::Rm {
+                path,
+                recursive: args.recursive,
+                force: args.force,
+            }),
             WriteCommand::Mv => {
                 let from = check.needed("from", args.from);
                 let to = check.needed("to", args.to);
@@ -519,6 +599,8 @@ impl From<WriteInput> for WriteArgs {
             new: None,
             all: false,
             parents: false,
+            recursive: false,
+            force: false,
             from: None,
             to: None,
         };
@@ -539,7 +621,15 @@ impl From<WriteInput> for WriteArgs {
                 parents,
                 ..bare(WriteCommand::Mkdir, Some(path))
             },
-            WriteInput::Rm { path } => bare(WriteCommand::Rm, Some(path)),
+            WriteInput::Rm {
+                path,
+                recursive,
+                force,
+            } => Self {
+                recursive,
+                force,
+                ..bare(WriteCommand::Rm, Some(path))
+            },
             WriteInput::Mv { from, to } => Self {
                 from: Some(from),
                 to: Some(to),

@@ -76,18 +76,25 @@ pub enum Unedited {
 
 #[derive(Debug)]
 pub enum FsError {
+    /// Several paths failed. The last failure determines the exit code.
+    Several {
+        earlier: Vec<FsError>,
+        last: Box<FsError>,
+    },
     /// The workspace refused a call on `path`.
     Workspace {
         op: Op,
         path: String,
         failure: workspace::Failure,
     },
-    /// Workspace errors for paths that could not be walked.
-    Find { errors: Vec<FsError> },
     /// Each of `paths` has a `..` component, which `fs` refuses.
     DotDot { op: Op, paths: Vec<String> },
     /// `put` was given a path spelled as a directory (`dir/`, `dir/.`).
     NotAFilePath { path: String },
+    /// The workspace root itself cannot be removed.
+    RemoveRoot,
+    /// The paths of a recursive removal exceed the write budget.
+    RemovalTooLarge { path: String },
     /// A byte range of `cat` that would read past the per-invocation read budget.
     ReadTooLarge { path: String, wanted: u64 },
     /// `cat --lines` ran out of read budget at byte `at`, inside line `line`.
@@ -119,12 +126,13 @@ impl FsError {
     /// The command that failed.
     const fn op(&self) -> Op {
         match self {
+            Self::Several { last, .. } => last.op(),
             Self::Workspace { op, .. }
             | Self::DotDot { op, .. }
             | Self::TooManyCalls { op, .. }
             | Self::NoStdin { op, .. }
             | Self::Stdin { op, .. } => *op,
-            Self::Find { .. } => Op::Find,
+            Self::RemoveRoot | Self::RemovalTooLarge { .. } => Op::Rm,
             Self::ReadTooLarge { .. } | Self::LinesStopped { .. } => Op::Cat,
             Self::Different { .. } | Self::NotText { .. } | Self::DiffTooLarge { .. } => Op::Diff,
             Self::NotAFilePath { .. } | Self::StdinTooLarge { .. } | Self::EmptyStdin { .. } => {
@@ -189,7 +197,7 @@ fn failure(f: &mut fmt::Formatter<'_>, op: Op, failure: &workspace::Failure) -> 
         F::NotEmpty if op == Op::Mv => {
             "not-empty: a directory with entries is in the way; fs mv replaces only an empty one"
         }
-        F::NotEmpty => "not-empty: fs rm removes a file or an empty directory",
+        F::NotEmpty => "not-empty: add -r to remove it and everything in it",
         F::PermissionDenied => {
             "permission-denied: this grant reads the workspace and does not write it"
         }
@@ -229,6 +237,12 @@ impl fmt::Display for Unedited {
 impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Several { earlier, last } => {
+                for error in earlier {
+                    writeln!(f, "{error}")?;
+                }
+                last.fmt(f)
+            }
             Self::Workspace {
                 op,
                 path,
@@ -239,15 +253,6 @@ impl fmt::Display for FsError {
                 failure(f, *op, refused)?;
                 if matches!(op, Op::Put | Op::Edit) {
                     f.write_str("; nothing was written")?;
-                }
-                Ok(())
-            }
-            Self::Find { errors } => {
-                for (index, error) in errors.iter().enumerate() {
-                    if index != 0 {
-                        writeln!(f)?;
-                    }
-                    write!(f, "{error}")?;
                 }
                 Ok(())
             }
@@ -267,6 +272,13 @@ impl fmt::Display for FsError {
             Self::NotAFilePath { path } => write!(
                 f,
                 "fs put: '{path}': names a directory; fs put saves a file, so name one, as in dir/name; nothing was written"
+            ),
+            Self::RemoveRoot => {
+                f.write_str("fs rm: cannot remove the workspace root; name what is in it instead")
+            }
+            Self::RemovalTooLarge { path } => write!(
+                f,
+                "fs rm: '{path}': the paths total more than the {WRITE_LIMIT} bytes (16 MiB) one fs rm may write; nothing was removed; remove its subfolders first"
             ),
             Self::ReadTooLarge { path, wanted } => write!(
                 f,
@@ -303,6 +315,11 @@ impl fmt::Display for FsError {
             Self::TooManyCalls { op: Op::Edit, path } => write!(
                 f,
                 "fs edit: '{}': this would take more than the {CALL_LIMIT} workspace calls one fs command may make; name fewer files; nothing was written",
+                shown(path)
+            ),
+            Self::TooManyCalls { op: Op::Rm, path } => write!(
+                f,
+                "fs rm: '{}': this would take more than the {CALL_LIMIT} workspace calls one fs command may make; nothing was removed; remove its subfolders first",
                 shown(path)
             ),
             Self::TooManyCalls { op, path } => write!(
@@ -360,18 +377,17 @@ impl fmt::Display for FsError {
 impl Failure for FsError {
     fn code(&self) -> Code {
         let code = match self {
+            Self::Several { last, .. } => return last.code(),
             Self::Workspace {
                 failure: workspace::Failure::QuotaExceeded(_),
                 ..
             } => QUOTA,
-            Self::Find { errors } if matches!(errors.last(), Some(Self::TooManyCalls { .. })) => {
-                LIMIT
-            }
-            Self::Workspace { .. } | Self::Find { .. } => WORKSPACE,
-            Self::DotDot { .. } | Self::NotAFilePath { .. } => PATH,
+            Self::Workspace { .. } => WORKSPACE,
+            Self::DotDot { .. } | Self::NotAFilePath { .. } | Self::RemoveRoot => PATH,
             Self::ReadTooLarge { .. }
             | Self::LinesStopped { .. }
             | Self::StdinTooLarge { .. }
+            | Self::RemovalTooLarge { .. }
             | Self::EditTooLarge { .. }
             | Self::DiffTooLarge { .. }
             | Self::TooManyCalls { .. } => LIMIT,

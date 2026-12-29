@@ -23,7 +23,7 @@ fn long_help() -> Arg {
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  find . -type f -name '*.md'\n  fs df\n\nls, cat, diff, stat, du, df and find need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du, df and find also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  find . -type f -name '*.md'\n  fs df\n\nls, cat, diff, stat, du, df and find need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB. File reads and writes use 256 KiB calls.\n\nls, stat, du, df and find also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -32,9 +32,10 @@ pub struct Fs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List a directory; directories end in /
+    /// List files and directories, with / after each directory
     #[command(
-        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC). -lh prints those sizes as 1.4M or 312K, in units of 1024 and rounded up. -d prints the directory's own entry instead of what is in it. Names starting with a dot are always listed, so -a and -A change nothing.",
+        long_about = "List one name per line, directories ending in /. With several paths, print files first, then each directory under its own heading, in the order given. Try fs ls -l src tests. -d prints each path itself in order, without headings. Names starting with a dot are always listed, so -a and -A change nothing.\n\n-l adds kind (d or -), size in bytes and modification time (UTC). -lh prints those sizes as 1.4M or 312K, in units of 1024 and rounded up. All paths share 4,096 workspace calls, one per path plus one per page of up to 1,024 entries.",
+        override_usage = "fs ls [OPTIONS] [PATH...]",
         after_help = PATHS,
         disable_help_flag = true,
         arg = long_help()
@@ -55,8 +56,9 @@ enum Command {
         /// Changes nothing, as -a
         #[arg(short = 'A', long)]
         almost_all: bool,
-        /// The directory; the workspace root when absent
-        path: Option<String>,
+        /// Files or directories, defaulting to the workspace root
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
     },
     /// Print a file, whole or a slice
     #[command(
@@ -89,9 +91,10 @@ enum Command {
     /// Print an entry's kind, size and modification time
     #[command(after_help = PATHS)]
     Stat { path: String },
-    /// Total the bytes, files and directories under a path
+    /// Total the bytes, files and directories under each path
     #[command(
-        long_about = "Total the bytes, files and directories under a path, the path itself not counted. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up. One fs du makes at most 4,096 workspace calls, one per 1,024 entries of each directory.",
+        long_about = "Total the bytes, files and directories under each path in order, excluding the starting directory itself. Try fs du -sh src tests. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up. All paths share 4,096 workspace calls, one per path plus one per page of up to 1,024 entries in each directory visited.",
+        override_usage = "fs du [OPTIONS] [PATH...]",
         after_help = PATHS,
         disable_help_flag = true,
         arg = long_help()
@@ -100,11 +103,12 @@ enum Command {
         /// Print the bytes as 1.4M or 312K
         #[arg(short = 'h')]
         human: bool,
-        /// Changes nothing: du prints one total already
+        /// Already the default, one total per path
         #[arg(short = 's')]
         summarize: bool,
-        /// The workspace root when absent
-        path: Option<String>,
+        /// Files or directories, defaulting to the workspace root
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
     },
     /// Print the pool's usage, limits and headroom
     #[command(
@@ -159,12 +163,20 @@ enum Command {
         parents: bool,
         path: String,
     },
-    /// Remove a file or an empty directory
+    /// Remove a file, an empty directory or, with -r, a whole tree
     #[command(
-        long_about = "Remove a file or an empty directory, at once. A directory with entries is refused: remove them first. A PATH ending in / must be a directory.",
+        long_about = "Remove a file or an empty directory. Use fs rm -rf repo to remove a directory and everything in it, if it exists. A PATH ending in / must be a directory. The workspace root cannot be removed. Name an entry inside it.\n\nWith -r, the command removes the whole tree or nothing. One call lists up to 1,024 entries of one directory. If the tree needs more than 4,096 workspace calls or 16 MiB of paths, remove its subfolders first.",
         after_help = PATHS
     )]
-    Rm { path: String },
+    Rm {
+        /// Remove a directory and everything in it
+        #[arg(short, visible_short_alias = 'R', long)]
+        recursive: bool,
+        /// Succeed silently if PATH is missing
+        #[arg(short, long)]
+        force: bool,
+        path: String,
+    },
     /// Move or rename an entry
     #[command(
         long_about = "Move FROM to TO, at once. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced. A FROM or TO ending in / must be a directory, so a file there is never replaced.",
@@ -226,9 +238,9 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             directory,
             all: _,
             almost_all: _,
-            path,
-        } => read(ReadInput::Ls {
-            path: path.map(checked).transpose()?,
+            paths,
+        } => read(ReadInput::LsPaths {
+            paths: all_checked(paths)?,
             long,
             human,
             directory,
@@ -269,9 +281,9 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         Command::Du {
             human,
             summarize: _,
-            path,
-        } => read(ReadInput::Du {
-            path: path.map(checked).transpose()?,
+            paths,
+        } => read(ReadInput::DuPaths {
+            paths: all_checked(paths)?,
             human,
         }),
         Command::Df { human } => read(ReadInput::Df { human }),
@@ -316,7 +328,13 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             path: checked(path)?,
             parents,
         }),
-        Command::Rm { path } => write(WriteInput::Rm {
+        Command::Rm {
+            path,
+            recursive,
+            force,
+        } => write(WriteInput::Rm {
+            recursive,
+            force,
             path: checked(path)?,
         }),
         Command::Mv { from, to } => {

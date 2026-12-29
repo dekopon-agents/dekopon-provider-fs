@@ -137,6 +137,33 @@ fn read_commands_propose_fs_read() {
 }
 
 #[test]
+fn several_paths_propose_the_same_read_through_each_alias() {
+    let aliases = <FsProvider as provider::Provider>::ALIASES;
+    for command in ["ls", "du"] {
+        let alias = aliases.iter().find(|alias| alias.name == command).unwrap();
+        assert_eq!(alias.word, "fs");
+        let mut expanded = alias.args.to_vec();
+        expanded.extend(["a", "b"]);
+        let explicit = read(&[command, "a", "b"]);
+        assert_eq!(read(&expanded), explicit);
+        assert_eq!(explicit, json!({"command": command, "paths": ["a", "b"]}));
+    }
+}
+
+#[test]
+fn several_paths_are_documented_and_checked_together() {
+    for command in ["ls", "du"] {
+        let page = help(&[command, "--help"]);
+        assert!(page.contains("PATH..."), "{page}");
+        assert!(page.contains("4,096"), "{page}");
+        assert_eq!(
+            usage(&[command, "a", "../b", "c/.."], false),
+            "fs: '../b' and 'c/..' have a .. component, which fs refuses"
+        );
+    }
+}
+
+#[test]
 fn write_commands_propose_fs_write() {
     assert_eq!(
         write(&["put", "pr.diff"]),
@@ -157,6 +184,29 @@ fn write_commands_propose_fs_write() {
     assert_eq!(
         write(&["mv", "a", "b"]),
         json!({"command": "mv", "from": "a", "to": "b"})
+    );
+}
+
+#[test]
+fn rm_flags_propose_the_same_recursive_removal() {
+    for words in [
+        &["rm", "-rf", "a"][..],
+        &["rm", "-r", "-f", "a"],
+        &["rm", "-Rf", "a"],
+        &["rm", "--recursive", "--force", "a"],
+    ] {
+        assert_eq!(
+            write(words),
+            json!({"command": "rm", "path": "a", "recursive": true, "force": true})
+        );
+    }
+    assert_eq!(
+        write(&["rm", "-f", "a"]),
+        json!({"command": "rm", "path": "a", "force": true})
+    );
+    assert_eq!(
+        write(&["rm", "-R", "a"]),
+        json!({"command": "rm", "path": "a", "recursive": true})
     );
 }
 
@@ -232,7 +282,7 @@ fn usage_errors_name_what_is_wrong() {
     assert!(usage(&["diff", "f"], false).contains("<NEW>"));
     assert!(usage(&["ls", "-R"], false).contains("-R"));
     assert!(usage(&["chmod", "f"], false).contains("chmod"));
-    assert!(usage(&["rm", "-r", "dir"], false).contains("-r"));
+    assert!(usage(&["rm", "-r", "dir", "other"], false).contains("other"));
 }
 
 #[test]
@@ -312,7 +362,18 @@ fn help_says_what_each_command_does_and_its_limits() {
     // A usage error shows the help whole.
     let short = usage(&["edit", "f"], false);
     assert!(!short.contains("truncated"), "{short}");
-    assert!(help(&["rm", "--help"]).contains("empty directory"));
+    let rm = help(&["rm", "--help"]);
+    for text in [
+        "empty directory",
+        "fs rm -rf repo",
+        "-R",
+        "--recursive",
+        "--force",
+        "4,096",
+        "16 MiB",
+    ] {
+        assert!(rm.contains(text), "{text}: {rm}");
+    }
     assert!(help(&["mv", "--help"]).contains("replaced"));
     assert!(help(&["du", "--help"]).contains("4,096"));
     assert!(help(&["df", "--help"]).contains("headroom"));
@@ -344,6 +405,7 @@ fn a_dot_dot_component_anywhere_is_a_usage_error_naming_the_path() {
         (&["mv", "folder/a", "archive/.."][..], false, "archive/.."),
         (&["mv", "archive/../d", "e"], false, "archive/../d"),
         (&["rm", "archive/../b"], false, "archive/../b"),
+        (&["rm", "-rf", "archive/../b"], false, "archive/../b"),
         (&["put", "archive/../c"], true, "archive/../c"),
         (&["cat", "./notes/../notes/x"], false, "./notes/../notes/x"),
         (&["ls", ".."], false, ".."),

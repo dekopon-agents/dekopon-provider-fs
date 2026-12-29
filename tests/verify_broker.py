@@ -7,7 +7,8 @@ that each land or keep the old bytes; a file past one 256 KiB host read round-tr
 byte; a quota refusal at a lowered storage.fs.perPool.maxBytes while reads keep answering; two
 conversations that don't see each other's files; ls, stat, du and df answering without the fs prefix
 as they do with it; fs edit changing one file, several, none when one of them can't be changed, and
-one near the 16 MiB limits; fs diff of two files and of piped text; and a grant of fs.read alone refusing every write command.
+one near the 16 MiB limits; fs diff of two files and of piped text; fs rm -r freeing a large tree's
+bytes and file slots; and a grant of fs.read alone refusing every write command.
 
 The 0.128.0 broker sometimes hands piped stdin to the guest as an immediate end of input. fs put
 refuses an empty read, so that loss is an error the agent sees and never an emptied file. Each
@@ -381,6 +382,30 @@ def diffs(broker):
         ok(broker, ["rm", path])
 
 
+def seed_tree(home):
+    """Populate the temporary pool while the broker is stopped. Startup recounts its usage."""
+    repo, = (home / "storage").rglob("repo")
+    for index in range(2500):
+        directory = repo / f"d{index}"
+        directory.mkdir(mode=0o700)
+        for number in range(index, 14000, 2500):
+            (directory / f"f{number}").write_bytes(b"x")
+
+
+def remove_tree(broker, before):
+    same(ok(broker, ["du", "repo"]), b"path: repo\nbytes: 14000\nfiles: 14000\ndirectories: 2500\n")
+    full = ok(broker, ["df"]).splitlines()
+    assert full[0] != before[0] and full[2] != before[2], full
+    start = time.monotonic()
+    same(ok(broker, ["rm", "-r", "repo"]), b"")
+    elapsed = time.monotonic() - start
+    after = ok(broker, ["df"]).splitlines()
+    assert after[:3] == before[:3], (before, full, after)
+    _, result = refused(broker, ["stat", "repo"])
+    assert "not-found" in message_of(result), result
+    print(f"rm -r: 14000 files in 2500 directories in {elapsed:.3f}s, df back to {after[0].decode()}, {after[2].decode()}")
+
+
 def home_dir():
     temporary = tempfile.TemporaryDirectory(prefix="fs-broker-")
     home = pathlib.Path(temporary.name).resolve()
@@ -441,8 +466,12 @@ def main():
             print("  " + ok(broker, ["ls", "-l"]).decode().rstrip().replace("\n", "\n  "))
             edits(broker)
             diffs(broker)
+            before = ok(broker, ["df"]).splitlines()
+            ok(broker, ["mkdir", "repo"])
 
+        seed_tree(home)
         with Broker(home) as broker:
+            remove_tree(broker, before)
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             same(ok(broker, ["cat", "big.bin"]), big)
             same(ok(broker, ["cat", "scripts/lib/stats.py"]), b"print(sum(range(10)))\n")
@@ -478,7 +507,7 @@ def main():
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             for argv, stdin in [(["put", "report.md"], b"x"), (["mkdir", "d"], None),
                                 (["edit", "report.md", "--old", "final", "--new", "x"], None), (["rm", "report.md"], None),
-                                (["mv", "report.md", "r.md"], None)]:
+                                (["rm", "-r", "scripts"], None), (["mv", "report.md", "r.md"], None)]:
                 stdout, response = broker.run(argv, stdin)
                 outcome = outcome_of(response)
                 assert stdout == b"" and outcome["type"] == "rendered", response
@@ -488,6 +517,7 @@ def main():
             stdout, _, status, _ = same_without_prefix(broker, ["ls", "-l"])
             assert status == 0 and b"report.md" in stdout, stdout
             print("  ls -l answers as fs ls -l")
+            same(ok(broker, ["cat", "scripts/lib/stats.py"]), b"print(sum(range(10)))\n")
             same(ok(broker, ["cat", "report.md"]), b"final\n")
             print("  and report.md is unchanged")
         print(f"puts sent again after the broker lost their stdin: {RETRIES['count']}")

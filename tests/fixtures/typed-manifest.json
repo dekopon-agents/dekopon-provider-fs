@@ -115,7 +115,7 @@
             ]
           },
           "path": {
-            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff, df and find.",
+            "description": "One entry. Required by cat and stat. With neither path nor paths, ls and du read the workspace root. Unused by diff, df and find.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
@@ -124,12 +124,13 @@
             ]
           },
           "paths": {
-            "description": "find only: starting paths as typed, defaulting to a single dot.",
+            "description": "For ls and du, give paths in order instead of path. For find, give starting paths as typed, defaulting to a single dot.",
             "items": {
               "maxLength": 4096,
               "minLength": 1,
               "type": "string"
             },
+            "minItems": 1,
             "type": [
               "array",
               "null"
@@ -213,12 +214,12 @@
     },
     {
       "id": "fs.write",
-      "description": "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds",
+      "description": "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or directory (a whole tree with -r), or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds",
       "effect": "local-write",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry.",
+        "description": "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or directory (a whole tree with recursive), mv moves an entry.",
         "properties": {
           "all": {
             "description": "edit only: replace every place; without it `old` must be in each file exactly once.",
@@ -234,6 +235,10 @@
               "mv"
             ],
             "type": "string"
+          },
+          "force": {
+            "description": "rm only: succeed silently if the path is missing.",
+            "type": "boolean"
           },
           "from": {
             "description": "mv only: the entry to move.",
@@ -280,6 +285,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "recursive": {
+            "description": "rm only: remove a directory and everything in it.",
+            "type": "boolean"
           },
           "to": {
             "description": "mv only: where it goes; into it when it is a directory.",

@@ -77,6 +77,44 @@ fn resolve_all(op: Op, raws: &[String]) -> Result<Vec<Target<'_>>, FsError> {
     }
 }
 
+fn paths_or_root(op: Op, paths: &[String]) -> Result<Vec<Target<'_>>, FsError> {
+    if paths.is_empty() {
+        Ok(vec![resolve(op, "")?])
+    } else {
+        resolve_all(op, paths)
+    }
+}
+
+/// Keep workspace errors until the other paths have printed. A call limit or closed
+/// stdout stops the whole command immediately.
+#[derive(Default)]
+struct PathErrors(Vec<FsError>);
+
+impl PathErrors {
+    fn record(&mut self, step: Step) -> Step {
+        let Err(Stop::Failed(error)) = step else {
+            return step;
+        };
+        let per_path = matches!(error, FsError::Workspace { .. });
+        self.0.push(error);
+        if per_path { Ok(()) } else { self.finish() }
+    }
+
+    fn finish(&mut self) -> Step {
+        let Some(last) = self.0.pop() else {
+            return Ok(());
+        };
+        if self.0.is_empty() {
+            return Err(last.into());
+        }
+        Err(FsError::Several {
+            earlier: std::mem::take(&mut self.0),
+            last: Box::new(last),
+        }
+        .into())
+    }
+}
+
 /// Runs one `fs.read` command against `pool`, printing to `out`; only `diff` reads `stdin`.
 pub fn read<P: Pool, R: Read, W: Write>(
     pool: &P,
@@ -90,12 +128,13 @@ pub fn read<P: Pool, R: Read, W: Write>(
             long,
             human,
             directory,
-        } => {
-            let pool = Counted::new(pool, Op::Ls);
-            resolve(Op::Ls, path.as_deref().unwrap_or(""))
-                .map_err(Stop::from)
-                .and_then(|path| ls(&pool, &path, *long, *human, *directory, out))
-        }
+        } => ls(pool, path.as_slice(), *long, *human, *directory, out),
+        ReadInput::LsPaths {
+            paths,
+            long,
+            human,
+            directory,
+        } => ls(pool, paths, *long, *human, *directory, out),
         ReadInput::Cat { path, slice } => {
             let pool = Counted::new(pool, Op::Cat);
             resolve(Op::Cat, path)
@@ -112,12 +151,8 @@ pub fn read<P: Pool, R: Read, W: Write>(
                 .map_err(Stop::from)
                 .and_then(|path| stat(&pool, &path, out))
         }
-        ReadInput::Du { path, human } => {
-            let pool = Counted::new(pool, Op::Du);
-            resolve(Op::Du, path.as_deref().unwrap_or(""))
-                .map_err(Stop::from)
-                .and_then(|path| du(&pool, &path, *human, out))
-        }
+        ReadInput::Du { path, human } => du(pool, path.as_slice(), *human, out),
+        ReadInput::DuPaths { paths, human } => du(pool, paths, *human, out),
         ReadInput::Df { human } => df(pool, *human, out),
         ReadInput::Find { paths, expression } => {
             let pool = Counted::new(pool, Op::Find);
@@ -167,16 +202,13 @@ pub fn write<P: Pool, R: Read, W: Write>(
             let pool = Counted::new(pool, Op::Mkdir);
             mkdir(&pool, &resolve(Op::Mkdir, path)?.path, *parents)
         }
-        WriteInput::Rm { path } => {
+        WriteInput::Rm {
+            path,
+            recursive,
+            force,
+        } => {
             let pool = Counted::new(pool, Op::Rm);
-            let target = resolve(Op::Rm, path)?;
-            if target.dir {
-                kind_checked(&pool, &target)?;
-            }
-            pool.call(&target.path)?;
-            pool.pool
-                .remove(&target.path)
-                .map_err(|error| pool.failed(&target.path, error))
+            rm(&pool, &resolve(Op::Rm, path)?, *recursive, *force)
         }
         WriteInput::Mv { from, to } => {
             let pool = Counted::new(pool, Op::Mv);
@@ -256,27 +288,48 @@ fn found<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<EntrySta
 }
 
 fn ls<P: Pool>(
-    pool: &Counted<'_, P>,
-    target: &Target<'_>,
+    pool: &P,
+    paths: &[String],
     long: bool,
     human: bool,
     directory: bool,
     out: &mut impl Write,
 ) -> Step {
-    let path = target.path.as_str();
-    let entry = found(pool, target)?;
-    if directory || matches!(entry.kind, EntryKind::File) {
-        return emit(out, entry_line(path, &entry, long, human).as_bytes());
-    }
-    let mut text = String::new();
-    pool.pages(path, |page| {
-        text.clear();
-        for entry in &page.entries {
-            text.push_str(&entry_line(&entry.name, &entry.stat, long, human));
+    let pool = Counted::new(pool, Op::Ls);
+    let mut errors = PathErrors::default();
+    let mut dirs = Vec::new();
+    let mut gap = "";
+    for target in paths_or_root(Op::Ls, paths)? {
+        match found(&pool, &target) {
+            Ok(entry) if directory || matches!(entry.kind, EntryKind::File) => {
+                emit(
+                    out,
+                    entry_line(&target.path, &entry, long, human).as_bytes(),
+                )?;
+                gap = "\n";
+            }
+            Ok(_) => dirs.push(target),
+            Err(error) => errors.record(Err(error.into()))?,
         }
-        // A page is at most 1,024 lines; print it before asking for the next.
-        emit(out, text.as_bytes())
-    })
+    }
+    // Only the directory operands wait for the files. Stream their entries a page at a time.
+    let mut text = String::new();
+    for dir in dirs {
+        let mut heading = paths.len() > 1;
+        errors.record(pool.pages(&dir.path, |page| {
+            text.clear();
+            if heading {
+                text.push_str(&format!("{gap}{}:\n", dir.raw));
+                heading = false;
+                gap = "\n";
+            }
+            for entry in &page.entries {
+                text.push_str(&entry_line(&entry.name, &entry.stat, long, human));
+            }
+            emit(out, text.as_bytes())
+        }))?;
+    }
+    errors.finish()
 }
 
 fn cat<P: Pool>(
@@ -476,23 +529,11 @@ fn find<P: Pool>(
     expression: &Expression<'_>,
     out: &mut impl Write,
 ) -> Step {
-    let mut errors = Vec::new();
+    let mut errors = PathErrors::default();
     for start in starts {
-        match walk(pool, start, expression, out) {
-            Ok(()) => {}
-            Err(Stop::Failed(error @ FsError::Workspace { .. })) => errors.push(error),
-            Err(Stop::Failed(limit @ FsError::TooManyCalls { .. })) if !errors.is_empty() => {
-                errors.push(limit);
-                break;
-            }
-            Err(stop) => return Err(stop),
-        }
+        errors.record(walk(pool, start, expression, out))?;
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(FsError::Find { errors }.into())
-    }
+    errors.finish()
 }
 
 /// Resume the parent's current page after visiting a child directory. Keep only one
@@ -562,7 +603,16 @@ fn walk<P: Pool>(
     }
 }
 
-fn du<P: Pool>(
+fn du<P: Pool>(pool: &P, paths: &[String], human: bool, out: &mut impl Write) -> Step {
+    let pool = Counted::new(pool, Op::Du);
+    let mut errors = PathErrors::default();
+    for target in paths_or_root(Op::Du, paths)? {
+        errors.record(du_total(&pool, &target, human, out))?;
+    }
+    errors.finish()
+}
+
+fn du_total<P: Pool>(
     pool: &Counted<'_, P>,
     target: &Target<'_>,
     human: bool,
@@ -862,6 +912,66 @@ fn mkdir<P: Pool>(pool: &Counted<'_, P>, path: &str, parents: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+fn rm<P: Pool>(
+    pool: &Counted<'_, P>,
+    target: &Target<'_>,
+    recursive: bool,
+    force: bool,
+) -> Result<(), FsError> {
+    let path = target.path.as_str();
+    if path.is_empty() {
+        return Err(FsError::RemoveRoot);
+    }
+    if !recursive {
+        if target.dir {
+            kind_checked(pool, target)?;
+        }
+        pool.call(path)?;
+        return match pool.pool.remove(path) {
+            Err(StorageError {
+                failure: Failure::NotFound,
+                ..
+            }) if force => Ok(()),
+            result => result.map_err(|error| pool.failed(path, error)),
+        };
+    }
+
+    // remove_any accepts an absent entry. Check the operand before walking the tree.
+    let entry = match found(pool, target) {
+        Err(FsError::Workspace {
+            failure: Failure::NotFound,
+            ..
+        }) if force => return Ok(()),
+        result => result?,
+    };
+    // Record parents before children, then queue in reverse order.
+    let mut paths = vec![path.to_owned()];
+    let mut bytes = path.len() as u64;
+    let mut pending = Vec::new();
+    if matches!(entry.kind, EntryKind::Directory) {
+        pending.push(path.to_owned());
+    }
+    while let Some(dir) = pending.pop() {
+        pool.pages(&dir, |page| -> Result<(), FsError> {
+            for entry in page.entries {
+                let child = format!("{dir}/{}", entry.name);
+                bytes += child.len() as u64;
+                if bytes > WRITE_LIMIT {
+                    return Err(FsError::RemovalTooLarge {
+                        path: path.to_owned(),
+                    });
+                }
+                if matches!(entry.stat.kind, EntryKind::Directory) {
+                    pending.push(child.clone());
+                }
+                paths.push(child);
+            }
+            Ok(())
+        })?;
+    }
+    pool.queue_removals(path, paths)
 }
 
 fn mv<P: Pool>(pool: &Counted<'_, P>, from: &Target<'_>, to: &Target<'_>) -> Result<(), FsError> {
