@@ -1,6 +1,7 @@
 use clap::{Arg, ArgAction, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
+use crate::find;
 use crate::input::{
     Against, DotDot, NoReplacement, ReadInput, Replacement, Slice, WriteInput, workspace_path,
 };
@@ -22,7 +23,7 @@ fn long_help() -> Arg {
     name = "fs",
     version,
     about = "Files in the conversation's workspace: save once, edit in place, read back in later turns",
-    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  fs df\n\nls, cat, diff, stat, du and df need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."
+    after_help = "Examples:\n  gh pr diff 42 -R OWNER/REPO | fs put pr.diff\n  fs cat pr.diff --lines 120:180\n  fs cat scripts/stats.py | python -\n  fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'\n  sed s/a/b/ notes.md | fs diff notes.md -\n  fs ls -l scripts\n  find . -type f -name '*.md'\n  fs df\n\nls, cat, diff, stat, du, df and find need fs.read; put, edit, mkdir, rm and mv need fs.write.\nEach command reads at most 16 MiB and writes at most 16 MiB, in 256 KiB workspace calls.\n\nls, stat, du, df and find also work without the fs prefix: ls -l scripts is fs ls -l scripts."
 )]
 pub struct Fs {
     #[command(subcommand)]
@@ -115,6 +116,16 @@ enum Command {
         /// Print the bytes as 1.4M or 312K
         #[arg(short = 'h')]
         human: bool,
+    },
+    /// List matching files and directories under each path
+    #[command(
+        override_usage = find::USAGE,
+        long_about = "List each path (default .) and its descendants, including dot names. -maxdepth N limits the whole walk, starting at depth 0. -type f selects files and -type d directories.\n\nQuote globs. -name matches the last component. -path matches the printed path, where * matches / too. Adjacent tests must all pass. -o tries the next group only if the previous group failed. Matches print once unless you give -print, which prints wherever reached.\n\nTry find . -type f -name '*.md'\nOne fs find makes at most 4,096 workspace calls, one per start and one per page of up to 1,024 entries in each directory.",
+        after_help = PATHS
+    )]
+    Find {
+        #[arg(allow_hyphen_values = true, hide = true)]
+        words: Vec<String>,
     },
     /// Save piped stdin to a file
     #[command(
@@ -264,6 +275,14 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             human,
         }),
         Command::Df { human } => read(ReadInput::Df { human }),
+        Command::Find { mut words } => {
+            let starts = words.iter().take_while(|word| find::is_path(word)).count();
+            let expression = find::parse(words.split_off(starts))?;
+            read(ReadInput::Find {
+                paths: all_checked(words)?,
+                expression,
+            })
+        }
         Command::Put { path } if !stdin_piped => Err(Usage::new(format!(
             "fs put saves piped stdin: `cmd | fs put {path}`"
         ))),

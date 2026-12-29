@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::find::{self, FindTerm};
+
 /// One read of the conversation's workspace. Paths are relative to the workspace root; a leading
 /// `/` names the root, `.` names the directory it is in, and a path with a `..` component is
 /// refused.
@@ -25,6 +27,11 @@ pub enum ReadInput {
     Du { path: Option<String>, human: bool },
     /// Print the pool's usage, limits and headroom.
     Df { human: bool },
+    /// List matching entries under each path, starting at . when no path is given.
+    Find {
+        paths: Vec<String>,
+        expression: Vec<FindTerm>,
+    },
 }
 
 /// What `diff` compares a file with.
@@ -73,20 +80,28 @@ pub enum ReadCommand {
     Stat,
     Du,
     Df,
+    Find,
 }
 
 /// `fs.read`'s input as it crosses the wire: one closed object for every command.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written."
+    description = "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage, find lists matching paths in a tree. Nothing is written."
 )]
 pub struct ReadArgs {
     pub command: ReadCommand,
-    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.
+    /// The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff, df and find.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub path: Option<String>,
+    /// find only: starting paths as typed, defaulting to a single dot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(inner(length(min = 1, max = 4096)))]
+    pub paths: Option<Vec<String>>,
+    /// find only: adjacent terms are ANDed before OR. Without print, print every match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<Vec<FindTerm>>,
     /// ls only: show kind, size and modification time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long: bool,
@@ -286,6 +301,7 @@ impl TryFrom<ReadArgs> for ReadInput {
             ReadCommand::Stat => "stat",
             ReadCommand::Du => "du",
             ReadCommand::Df => "df",
+            ReadCommand::Find => "find",
         };
         let mut check = Check {
             command: name,
@@ -305,7 +321,14 @@ impl TryFrom<ReadArgs> for ReadInput {
             check.unused("old", args.old.is_some());
             check.unused("new", args.new.is_some());
         }
-        if matches!(command, ReadCommand::Diff | ReadCommand::Df) {
+        if command != ReadCommand::Find {
+            check.unused("paths", args.paths.is_some());
+            check.unused("expression", args.expression.is_some());
+        }
+        if matches!(
+            command,
+            ReadCommand::Diff | ReadCommand::Df | ReadCommand::Find
+        ) {
             check.unused("path", args.path.is_some());
         }
         let input = match command {
@@ -340,6 +363,16 @@ impl TryFrom<ReadArgs> for ReadInput {
                 human: args.human,
             }),
             ReadCommand::Df => Some(Self::Df { human: args.human }),
+            ReadCommand::Find => {
+                let expression = args.expression.unwrap_or_default();
+                if let Err(message) = find::validate(&expression) {
+                    check.faults.push(message.to_owned());
+                }
+                Some(Self::Find {
+                    paths: args.paths.unwrap_or_default(),
+                    expression,
+                })
+            }
         };
         check.done(input)
     }
@@ -350,6 +383,8 @@ impl From<ReadInput> for ReadArgs {
         let bare = |command, path| Self {
             command,
             path,
+            paths: None,
+            expression: None,
             long: false,
             human: false,
             directory: false,
@@ -382,6 +417,11 @@ impl From<ReadInput> for ReadArgs {
             ReadInput::Du { path, human } => Self {
                 human,
                 ..bare(ReadCommand::Du, path)
+            },
+            ReadInput::Find { paths, expression } => Self {
+                paths: (!paths.is_empty()).then_some(paths),
+                expression: (!expression.is_empty()).then_some(expression),
+                ..bare(ReadCommand::Find, None)
             },
             ReadInput::Df { human } => Self {
                 human,

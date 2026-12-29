@@ -1,7 +1,7 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "fs",
-  "description": "Files in the conversation's workspace: ls, cat, diff, stat, du and df read it; put, edit, mkdir, rm and mv change it",
+  "description": "Files in the conversation's workspace: ls, cat, diff, stat, du, df and find read it; put, edit, mkdir, rm and mv change it",
   "capabilities": [
     {
       "id": "fs.read",
@@ -10,7 +10,7 @@
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage. Nothing is written.",
+        "description": "Read the conversation's workspace: ls lists a directory, cat prints a file or a slice of it, diff shows what differs between two text files, stat describes an entry, du totals a tree, df shows the pool's usage, find lists matching paths in a tree. Nothing is written.",
         "properties": {
           "command": {
             "description": "The read commands.",
@@ -20,13 +20,73 @@
               "diff",
               "stat",
               "du",
-              "df"
+              "df",
+              "find"
             ],
             "type": "string"
           },
           "directory": {
             "description": "ls only: show the directory itself, not what is in it.",
             "type": "boolean"
+          },
+          "expression": {
+            "description": "find only: adjacent terms are ANDed before OR. Without print, print every match.",
+            "items": {
+              "description": "An ordered test, operator or action in a find expression.",
+              "oneOf": [
+                {
+                  "enum": [
+                    "file",
+                    "directory",
+                    "or",
+                    "print"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "max-depth": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "max-depth"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "human": {
             "description": "ls, du and df only: print sizes as 1.4M or 312K, in units of 1024 and rounded up.",
@@ -55,11 +115,23 @@
             ]
           },
           "path": {
-            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.",
+            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff, df and find.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "description": "find only: starting paths as typed, defaulting to a single dot.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -256,6 +328,13 @@
       "word": "fs",
       "args": [
         "df"
+      ]
+    },
+    {
+      "name": "find",
+      "word": "fs",
+      "args": [
+        "find"
       ]
     }
   ]

@@ -154,6 +154,13 @@ impl<'a, P: Pool> Counted<'a, P> {
             .map_err(|error| self.failed(path, error))
     }
 
+    pub(crate) fn page(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, FsError> {
+        self.call(dir)?;
+        self.pool
+            .list(dir, cursor)
+            .map_err(|error| self.failed(dir, error))
+    }
+
     /// Every page of a directory, one page at a time.
     pub(crate) fn pages<E: From<FsError>>(
         &self,
@@ -162,11 +169,7 @@ impl<'a, P: Pool> Counted<'a, P> {
     ) -> Result<(), E> {
         let mut cursor: Option<String> = None;
         loop {
-            self.call(dir)?;
-            let listing = self
-                .pool
-                .list(dir, cursor.as_deref())
-                .map_err(|error| self.failed(dir, error))?;
+            let listing = self.page(dir, cursor.as_deref())?;
             let next = listing.next_cursor.clone();
             page(listing)?;
             match next {

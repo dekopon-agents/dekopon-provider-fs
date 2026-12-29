@@ -79,7 +79,7 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
         .iter()
         .map(|alias| (alias.name.as_str(), alias.word.as_str(), &alias.args[..]))
         .collect();
-    let short = ["ls", "stat", "du", "df"].map(str::to_owned);
+    let short = ["ls", "stat", "du", "df", "find"].map(str::to_owned);
     assert_eq!(
         aliases,
         [
@@ -87,6 +87,7 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
             ("stat", "fs", &short[1..2]),
             ("du", "fs", &short[2..3]),
             ("df", "fs", &short[3..4]),
+            ("find", "fs", &short[4..5]),
         ]
     );
     let ids: Vec<&str> = manifest
@@ -113,7 +114,7 @@ fn the_manifest_lists_a_read_and_a_write_capability_with_closed_inputs() {
     }
     assert_eq!(
         manifest.capabilities[0].input_schema["properties"]["command"]["enum"],
-        json!(["ls", "cat", "diff", "stat", "du", "df"])
+        json!(["ls", "cat", "diff", "stat", "du", "df", "find"])
     );
     assert_eq!(
         manifest.capabilities[1].input_schema["properties"]["command"]["enum"],
@@ -184,6 +185,14 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
     let read = serde_json::from_value::<ReadInput>(json!({"command": "df", "directory": true}));
     assert_eq!(read.unwrap_err().to_string(), "df does not take directory");
     for (input, said) in [
+        (
+            json!({"command":"find", "path":"a", "long":true, "expression":["or"]}),
+            "find does not take long; find does not take path; -o needs an expression on both sides",
+        ),
+        (
+            json!({"command":"df", "paths":["a"], "expression":["print"]}),
+            "df does not take paths; df does not take expression",
+        ),
         (
             json!({"command": "cat", "path": "a", "human": true}),
             "cat does not take human",
@@ -521,5 +530,31 @@ fn neither_capability_runs_without_a_storage_grant() {
             "{capability}: {}",
             failure.error
         );
+    }
+}
+
+#[test]
+fn find_keeps_stdout_and_reports_missing_starts_under_read_only_access() {
+    let workspace = Workspace::new().unwrap();
+    assert_eq!(typed(&workspace, &["put", "file.md"], Some(b"kept")).0, 0);
+    let ran = call(
+        &workspace,
+        StorageAccess::ReadOnly,
+        "fs.read",
+        &json!({"command":"find", "paths":["./missing", "."], "expression":["file", {"name":"*.md"}]}),
+        None,
+    );
+    assert_eq!(ran.status, 1);
+    assert_eq!(
+        ran.stderr,
+        "fs find: './missing': not-found: no such file or directory\n"
+    );
+    assert_eq!(ran.stdout, b"./file.md\n");
+    for words in [
+        &["find", ".", "-delete"][..],
+        &["find", ".", "-exec", "rm", "{}", "+"],
+    ] {
+        assert_eq!(typed(&workspace, words, None).0, 2);
+        assert_eq!(cat(&workspace, "file.md").stdout, b"kept");
     }
 }

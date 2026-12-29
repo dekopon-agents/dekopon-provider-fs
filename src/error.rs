@@ -27,6 +27,7 @@ pub enum Op {
     Diff,
     Stat,
     Du,
+    Find,
     Put,
     Edit,
     Mkdir,
@@ -42,6 +43,7 @@ impl Op {
             Self::Diff => "diff",
             Self::Stat => "stat",
             Self::Du => "du",
+            Self::Find => "find",
             Self::Put => "put",
             Self::Edit => "edit",
             Self::Mkdir => "mkdir",
@@ -80,6 +82,8 @@ pub enum FsError {
         path: String,
         failure: workspace::Failure,
     },
+    /// Workspace errors for paths that could not be walked.
+    Find { errors: Vec<FsError> },
     /// Each of `paths` has a `..` component, which `fs` refuses.
     DotDot { op: Op, paths: Vec<String> },
     /// `put` was given a path spelled as a directory (`dir/`, `dir/.`).
@@ -120,6 +124,7 @@ impl FsError {
             | Self::TooManyCalls { op, .. }
             | Self::NoStdin { op, .. }
             | Self::Stdin { op, .. } => *op,
+            Self::Find { .. } => Op::Find,
             Self::ReadTooLarge { .. } | Self::LinesStopped { .. } => Op::Cat,
             Self::Different { .. } | Self::NotText { .. } | Self::DiffTooLarge { .. } => Op::Diff,
             Self::NotAFilePath { .. } | Self::StdinTooLarge { .. } | Self::EmptyStdin { .. } => {
@@ -229,10 +234,20 @@ impl fmt::Display for FsError {
                 path,
                 failure: refused,
             } => {
-                write!(f, "fs {}: '{}': ", op.name(), shown(path))?;
+                let path = if *op == Op::Find { path } else { shown(path) };
+                write!(f, "fs {}: '{path}': ", op.name())?;
                 failure(f, *op, refused)?;
                 if matches!(op, Op::Put | Op::Edit) {
                     f.write_str("; nothing was written")?;
+                }
+                Ok(())
+            }
+            Self::Find { errors } => {
+                for (index, error) in errors.iter().enumerate() {
+                    if index != 0 {
+                        writeln!(f)?;
+                    }
+                    write!(f, "{error}")?;
                 }
                 Ok(())
             }
@@ -349,7 +364,10 @@ impl Failure for FsError {
                 failure: workspace::Failure::QuotaExceeded(_),
                 ..
             } => QUOTA,
-            Self::Workspace { .. } => WORKSPACE,
+            Self::Find { errors } if matches!(errors.last(), Some(Self::TooManyCalls { .. })) => {
+                LIMIT
+            }
+            Self::Workspace { .. } | Self::Find { .. } => WORKSPACE,
             Self::DotDot { .. } | Self::NotAFilePath { .. } => PATH,
             Self::ReadTooLarge { .. }
             | Self::LinesStopped { .. }

@@ -33,6 +33,7 @@ struct Tree {
     cap: Option<u64>,
     refuses: Option<&'static str>,
     opened: Cell<usize>,
+    stats: Cell<usize>,
     lists: Cell<usize>,
     queue: RefCell<Vec<Commit>>,
 }
@@ -81,6 +82,7 @@ impl Tree {
             cap: None,
             refuses: None,
             opened: Cell::new(0),
+            stats: Cell::new(0),
             lists: Cell::new(0),
             queue: RefCell::new(Vec::new()),
         }
@@ -222,6 +224,7 @@ impl Pool for Tree {
         Ok(file.bytes[start..end].to_vec())
     }
     fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError> {
+        self.stats.set(self.stats.get() + 1);
         Ok(self.node(&Self::key(path)?).as_ref().map(stat_of))
     }
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError> {
@@ -377,11 +380,13 @@ fn text(pool: &Tree, input: ReadInput) -> String {
 
 /// What a read command prints, from the words the agent types after `fs`.
 fn typed(pool: &Tree, words: &[&str]) -> String {
+    text(pool, read_input(words))
+}
+
+fn read_input(words: &[&str]) -> ReadInput {
     let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     match provider::command::<FsProvider>(&argv, false) {
-        CommandRunOutcome::Proposed { input, .. } => {
-            text(pool, serde_json::from_value(input).unwrap())
-        }
+        CommandRunOutcome::Proposed { input, .. } => serde_json::from_value(input).unwrap(),
         other => panic!("{words:?}: {other:?}"),
     }
 }
@@ -1752,4 +1757,302 @@ fn diff_leaves_a_closed_stdout_to_the_sdk() {
     };
     // The SDK then exits 141, as for every other command.
     read(&pool, &input, None::<Cursor<Vec<u8>>>, &mut Gone).unwrap();
+}
+
+#[test]
+fn find_walks_in_byte_order_across_pages_and_keeps_each_spelling() {
+    let pool = Tree::new(&[
+        ("w", None),
+        ("w/.dot", Some(b"")),
+        ("w/a.rs", Some(b"")),
+        ("w/x", None),
+        ("w/x/b.rs", Some(b"")),
+        ("w/z", Some(b"")),
+    ]);
+    assert_eq!(
+        typed(&pool, &["find", "w"]),
+        "w\nw/.dot\nw/a.rs\nw/x\nw/x/b.rs\nw/z\n"
+    );
+    assert_eq!(
+        typed(&pool, &["find"]),
+        ".\n./w\n./w/.dot\n./w/a.rs\n./w/x\n./w/x/b.rs\n./w/z\n"
+    );
+    assert_eq!(typed(&pool, &["find", "-type", "d"]), ".\n./w\n./w/x\n");
+    assert_eq!(
+        typed(&pool, &["find", "/w//x/", "./w/.", "-name", "b.rs"]),
+        "/w//x/b.rs\n./w/./x/b.rs\n"
+    );
+    assert_eq!(
+        typed(&pool, &["find", "w/x/b.rs", "./w/x/", "-maxdepth", "0"]),
+        "w/x/b.rs\n./w/x/\n"
+    );
+    assert_eq!(typed(&pool, &["find", "w/x/", "-name", "x"]), "w/x/\n");
+    assert_eq!(typed(&pool, &["find", "-name", "*w/*"]), "");
+    assert_eq!(typed(&pool, &["find", "-path", "./w*b.rs"]), "./w/x/b.rs\n");
+    assert_eq!(typed(&pool, &["find", "-type", "f", "-name", "*.md"]), "");
+}
+
+#[test]
+fn find_maxdepth_stops_before_listing_children() {
+    let pool = Tree::fixture();
+    assert_eq!(
+        typed(&pool, &["find", "-type", "d", "-maxdepth", "0"]),
+        ".\n"
+    );
+    assert_eq!((pool.stats.get(), pool.lists.get()), (1, 0));
+    assert_eq!(
+        typed(&pool, &["find", "-maxdepth", "1"]),
+        ".\n./notes.md\n./scripts\n"
+    );
+    assert_eq!((pool.stats.get(), pool.lists.get()), (2, 1));
+    assert_eq!(
+        typed(&pool, &["find", "-type", "f", "-maxdepth", "1"]),
+        "./notes.md\n"
+    );
+    assert_eq!((pool.stats.get(), pool.lists.get()), (3, 2));
+}
+
+#[test]
+fn find_print_is_a_short_circuited_action() {
+    let pool = Tree::fixture();
+    assert_eq!(
+        typed(
+            &pool,
+            &["find", "-type", "f", "-o", "-name", "lib", "-print"]
+        ),
+        "./scripts/lib\n"
+    );
+    assert_eq!(
+        typed(
+            &pool,
+            &["find", "notes.md", "-print", "-type", "d", "-o", "-print"]
+        ),
+        "notes.md\nnotes.md\n"
+    );
+    assert_eq!(
+        typed(
+            &pool,
+            &["find", "-type", "d", "-o", "-maxdepth", "1", "-print"]
+        ),
+        "./notes.md\n"
+    );
+    assert_eq!(
+        typed(
+            &pool,
+            &[
+                "find", "-name", "notes.md", "-o", "-type", "d", "-name", "lib"
+            ]
+        ),
+        "./notes.md\n./scripts/lib\n"
+    );
+}
+
+#[test]
+fn find_matches_globs_and_gnu_find_when_available() {
+    let pool = Tree::new(&[
+        ("a", None),
+        ("a/.a.md", Some(b"")),
+        ("a/dir.md", None),
+        ("a/dir.md/deep.md", Some(b"")),
+        ("a/x", None),
+        ("a/x/b", Some(b"")),
+        ("b", None),
+        ("b/abc.md", Some(b"")),
+        ("b/xyz", Some(b"")),
+        ("b/a*b", Some(b"")),
+        ("b/skip", Some(b"")),
+    ]);
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "find",
+                "a",
+                "b",
+                "-maxdepth",
+                "1",
+                "-type",
+                "f",
+                "-name",
+                "*.md",
+                "-o",
+                "-path",
+                "*x*",
+            ],
+            "a/.a.md\na/x\nb/abc.md\nb/xyz\n",
+        ),
+        (
+            &["find", "-type", "f", "-name", "[a-c]??.md"],
+            "./b/abc.md\n",
+        ),
+        (&["find", "b", "-name", r"a\*b"], "b/a*b\n"),
+        (&["find", "b", "-name", "[[:alpha:]]*.md"], "b/abc.md\n"),
+        (&["find", "b", "-name", "*b*.*d"], "b/abc.md\n"),
+        (
+            &["find", "-path", "./a*/[!.]*.md"],
+            "./a/dir.md\n./a/dir.md/deep.md\n",
+        ),
+        (
+            &["find", "./a/", "-type", "f", "-o", "-name", "x", "-print"],
+            "./a/x\n",
+        ),
+    ];
+    for (words, expected) in cases {
+        assert_eq!(typed(&pool, words), *expected, "{words:?}");
+    }
+    let Some(gnu) = ["find", "gfind"].into_iter().find(|cmd| {
+        Command::new(cmd).arg("--version").output().is_ok_and(|v| {
+            v.stdout.starts_with(b"find (GNU findutils)")
+                || v.stdout.starts_with(b"gfind (GNU findutils)")
+        })
+    }) else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("fs-find-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for (path, node) in pool.nodes.borrow().iter() {
+        match node {
+            Node::Dir => std::fs::create_dir(dir.join(path)).unwrap(),
+            Node::File(data) => std::fs::write(dir.join(path), data).unwrap(),
+        }
+    }
+    for (words, _) in cases {
+        let result = Command::new(gnu)
+            .current_dir(&dir)
+            .args(&words[1..])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let sorted = |s: String| {
+            let mut lines: Vec<_> = s.lines().map(str::to_owned).collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(
+            sorted(typed(&pool, words)),
+            sorted(String::from_utf8(result.stdout).unwrap()),
+            "{words:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn find_reports_missing_starts_and_visits_the_rest() {
+    let pool = Tree::fixture();
+    let input = read_input(&[
+        "find",
+        "",
+        "missing",
+        "./notes.md",
+        "notes.md/",
+        "./absent",
+        "scripts/lib/a.py",
+    ]);
+    let mut out = Vec::new();
+    let error = read(&pool, &input, None::<&[u8]>, &mut out).unwrap_err();
+    assert_eq!(out, b"./notes.md\nscripts/lib/a.py\n");
+    assert_eq!(error.code().status().get(), 1);
+    assert_eq!(
+        error.to_string(),
+        "fs find: '': not-found: no such file or directory\nfs find: 'missing': not-found: no such file or directory\nfs find: 'notes.md/': not-a-directory\nfs find: './absent': not-found: no such file or directory"
+    );
+    let input = serde_json::from_value(
+        serde_json::json!({"command":"find","paths":["scripts","../a","b/.."]}),
+    )
+    .unwrap();
+    let before = pool.stats.get();
+    assert_eq!(
+        run(&pool, input).unwrap_err().to_string(),
+        "fs find: '../a', 'b/..': the paths have a .. component, which fs refuses"
+    );
+    assert_eq!(pool.stats.get(), before);
+}
+
+#[test]
+fn find_streams_and_stops_at_a_closed_pipe_or_the_call_limit() {
+    let pool = Tree::fixture();
+    let input = read_input(&["find", "scripts", "-type", "d", "-name", "empty"]);
+    read(&pool, &input, None::<&[u8]>, &mut Gone).unwrap();
+    assert_eq!((pool.stats.get(), pool.lists.get()), (1, 1));
+
+    let pool = Tree::new(&[("d", None), ("d/f", Some(b""))]);
+    let input = ReadInput::Find {
+        paths: vec!["d".into(); 2049],
+        expression: vec![],
+    };
+    let mut out = Vec::new();
+    let error = read(&pool, &input, None::<&[u8]>, &mut out).unwrap_err();
+    assert_eq!(out, b"d\nd/f\n".repeat(2048));
+    assert_eq!((pool.stats.get(), pool.lists.get()), (2048, 2048));
+    assert_eq!(error.code().as_str(), "limit");
+    assert_eq!(
+        error.to_string(),
+        "fs find: 'd': this would take more than the 4096 workspace calls one fs command may make; name a smaller tree"
+    );
+
+    let mut paths = vec!["missing".into()];
+    paths.extend(vec!["d".into(); 2049]);
+    let input = ReadInput::Find {
+        paths,
+        expression: vec![],
+    };
+    let error = run(&pool, input).unwrap_err();
+    assert_eq!(error.code().as_str(), "limit");
+    assert!(
+        error
+            .to_string()
+            .starts_with("fs find: 'missing': not-found")
+    );
+    assert!(error.to_string().contains("4096 workspace calls"));
+    assert_eq!(pool.stats.get() + pool.lists.get(), 8192);
+}
+
+#[test]
+fn find_refuses_unsupported_words_and_malformed_expressions_before_a_walk() {
+    for args in [
+        &["-delete"][..],
+        &["-exec", "rm", "{}", "+"],
+        &["-size", "1"],
+        &["-mtime", "1"],
+        &["-print0"],
+        &["!"],
+        &["("],
+        &["-not"],
+        &["-iname"],
+        &["-mindepth", "1"],
+        &["-type", "l"],
+        &["-type"],
+        &["-maxdepth"],
+        &["-maxdepth", "+1"],
+        &["-name"],
+        &["-path"],
+        &["-maxdepth", "-1"],
+        &["-maxdepth", "x"],
+        &["-o", "-print"],
+        &["-print", "-o"],
+        &["-print", "-o", "-o", "-print"],
+    ] {
+        let words = [&["find", "."][..], args].concat();
+        let argv: Vec<_> = words.iter().map(|w| w.to_string()).collect();
+        let CommandRunOutcome::Failed { error } = provider::command::<FsProvider>(&argv, false)
+        else {
+            panic!("expected usage error for {words:?}")
+        };
+        assert_eq!(error.code, "usage");
+        assert!(
+            error
+                .message
+                .lines()
+                .next()
+                .unwrap()
+                .contains(if args.contains(&"-o") { "-o" } else { args[0] }),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("fs find [PATH]... [-maxdepth N] [-type f|d] [-name GLOB] [-path GLOB] [-o] [-print]"), "{}", error.message);
+    }
 }

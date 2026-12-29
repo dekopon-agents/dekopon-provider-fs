@@ -1,6 +1,6 @@
 # dekopon-provider-fs
 
-`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `diff`, `put`, `edit`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`. Reads and writes are separate capabilities, so Cedar grants them apart.
+`fs` commands over a Dekopon conversation's workspace: `ls`, `cat`, `diff`, `put`, `edit`, `mkdir`, `rm`, `mv`, `stat`, `du`, `df`, `find`. Reads and writes are separate capabilities, so Cedar grants them apart.
 
 An agent saves a diff, a data file or a script once, changes part of it in place, and reads it back in later turns, whole or a slice at a time:
 
@@ -11,10 +11,11 @@ fs cat scripts/stats.py | python -
 fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'
 sed s/a/b/ notes.md | fs diff notes.md -
 fs ls -l scripts
+find . -type f -name '*.md'
 fs df
 ```
 
-`ls`, `stat`, `du` and `df` also work without the `fs` prefix: `ls -l scripts` is `fs ls -l scripts`, under the same `fs.read` grant. `cat` keeps its prefix, since the agent's shell has its own `cat`. The commands that write keep theirs too.
+`ls`, `stat`, `du`, `df` and `find` also work without the `fs` prefix: `ls -l scripts` is `fs ls -l scripts`, under the same `fs.read` grant. `cat` keeps its prefix, since the agent's shell has its own `cat`. The commands that write keep theirs too.
 
 The folder is the conversation's workspace pool (`dekopon:storage/workspace`). Files outlive the turn and a broker restart, and everyone in the conversation sees the same folder. Another conversation has its own.
 
@@ -22,7 +23,7 @@ The folder is the conversation's workspace pool (`dekopon:storage/workspace`). F
 
 | Capability | Commands | Effect | Workspace grant |
 |---|---|---|---|
-| `fs.read` | `ls`, `cat`, `diff`, `stat`, `du`, `df` | read-only | `access: read-only` |
+| `fs.read` | `ls`, `cat`, `diff`, `stat`, `du`, `df`, `find` | read-only | `access: read-only` |
 | `fs.write` | `put`, `edit`, `mkdir`, `rm`, `mv` | local-write | `access: read-write` |
 
 Both import `dekopon:storage/workspace` and nothing else: no HTTP, no clock, no other storage. The broker must serve `dekopon:storage` 0.2.0, as 0.128.0 does; provider 0.1.0 is the one for a broker that serves the older interface. A broker grants them like this:
@@ -46,6 +47,7 @@ The typed inputs are one closed object per capability, `command` naming the comm
 ```json
 {"command": "cat", "path": "pr.diff", "slice": {"by": "lines", "from": 120, "to": 180}}
 {"command": "diff", "old": "a.rs", "new": "b.rs"}
+{"command": "find", "paths": ["."], "expression": ["file", {"name": "*.md"}]}
 {"command": "mv", "from": "draft.md", "to": "reports/"}
 {"command": "edit", "paths": ["a.rs", "b.rs"], "old": "forbid(unsafe_code)", "new": "deny(unsafe_code)"}
 ```
@@ -55,6 +57,7 @@ The typed inputs are one closed object per capability, `command` naming the comm
 Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`), or 2 for `diff`. A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
 - **`fs ls [-l] [-h] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-h` with `-l` prints sizes as people read them (see below). `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
+- **`fs find [PATH]... [-maxdepth N] [-type f|d] [-name GLOB] [-path GLOB] [-o] [-print]`** prints matching paths as it walks. Each start keeps its spelling and counts as depth 0. With no start, `find` prints `.` and paths beginning with `./`. Directories come before their contents, including dot names, with siblings in byte order. A missing start goes to stderr and sets exit status 1. The other starts still run.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
 - **`fs cat PATH --lines A:B`** prints lines A to B, counted from 1 as `sed -n 'A,Bp'` counts them: a last line without a newline is a line and is printed without one, `A:` runs to the end, B before A prints line A alone, and a range past the end prints what there is.
 - **`fs diff OLD NEW`** prints what differs between two text files as a unified diff, and `fs diff OLD -` compares with piped text (see below).
@@ -68,6 +71,14 @@ Paths are relative to the workspace root. A leading `/` names the root and `.` n
 - **`fs mv FROM TO`** moves an entry. When TO is a directory, FROM moves into it under its own name; a file at TO is replaced.
 
 `fs --help` and `fs COMMAND --help` say what each command does and its limits. `-h` is help too, except on `ls`, `du` and `df`.
+
+### How `find` selects paths
+
+`find . -type f -name '*.md'` prints Markdown files anywhere in the workspace. Quote globs so the shell passes them to `find`. Use `-type d` for directories. `-name` matches the last component and `-path` matches the whole printed path, where `*` can match slashes too.
+
+`find a b -maxdepth 1 -type f -name '*.md' -o -path '*x*'` visits just `a`, `b` and their immediate children. It prints Markdown files and any entry whose path contains `x`. Adjacent tests must all pass. `-o` tries its right side only if its left side fails. `-maxdepth` limits the whole walk wherever it appears.
+
+Without `-print`, each match prints once. With it, only a `-print` reached during evaluation prints a line. For example, `find . -type d -o -print` prints files. No matches means no output and exit 0.
 
 ### How `-h` prints sizes
 
@@ -163,7 +174,7 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 | Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB, the path counted | Refused; nothing is written |
 | Bytes `edit` reads, over all its files | 16 MiB | Refused, and it is the only thing said; nothing is written |
 | Bytes `edit` writes, over all its files | 16 MiB, the paths counted | The same |
-| Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
+| Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Stops the walk. `find` and `du` use one call per start and one per page of up to 1,024 entries in each directory |
 | One read or write call | 256 KiB | `cat` never holds more than one slice; `diff` and `edit` hold their files whole |
 
 If an operator lowers a per-invocation budget, the host refuses first and the call fails as a host error.
