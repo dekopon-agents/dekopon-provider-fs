@@ -71,7 +71,7 @@ impl Capability for Read {
 impl Capability for Write {
     type Provider = FsProvider;
     const NAME: &'static str = "write";
-    const DESCRIPTION: &'static str = "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds";
+    const DESCRIPTION: &'static str = "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or directory (a whole tree with -r), or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = WriteInput;

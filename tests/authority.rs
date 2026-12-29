@@ -154,6 +154,10 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
     assert_eq!(read.to_string(), "cat does not take long; cat needs path");
     for (input, said) in [
         (
+            json!({"command": "mkdir", "path": "a", "recursive": true, "force": true}),
+            "mkdir does not take recursive; mkdir does not take force",
+        ),
+        (
             json!({"command": "edit", "path": "a", "old": "x"}),
             "edit does not take path; edit needs paths; edit needs new",
         ),
@@ -264,6 +268,8 @@ fn a_read_only_grant_refuses_every_write_command_and_changes_nothing() {
         None,
     );
     assert_eq!(mkdir.status, 0, "{}", mkdir.stderr);
+    let saved = typed(&workspace, &["put", "dir/file"], Some(b"inside"));
+    assert_eq!(saved.0, 0, "{}", saved.1);
 
     for (input, stdin) in [
         (
@@ -282,6 +288,10 @@ fn a_read_only_grant_refuses_every_write_command_and_changes_nothing() {
         ),
         (json!({"command": "rm", "path": "keep.txt"}), None),
         (json!({"command": "rm", "path": "dir"}), None),
+        (
+            json!({"command": "rm", "path": "dir", "recursive": true}),
+            None,
+        ),
         (
             json!({"command": "mv", "from": "keep.txt", "to": "moved.txt"}),
             None,
@@ -303,6 +313,7 @@ fn a_read_only_grant_refuses_every_write_command_and_changes_nothing() {
     }
 
     assert_eq!(cat(&workspace, "keep.txt").stdout, b"kept\n");
+    assert_eq!(cat(&workspace, "dir/file").stdout, b"inside");
     let listed = call(
         &workspace,
         StorageAccess::ReadOnly,

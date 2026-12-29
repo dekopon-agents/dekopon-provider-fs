@@ -146,8 +146,12 @@ pub enum WriteInput {
     },
     /// Make a directory; with `parents`, make missing parents too and accept one that exists.
     Mkdir { path: String, parents: bool },
-    /// Remove a file or an empty directory.
-    Rm { path: String },
+    /// Remove a file or directory, including its contents with `recursive`.
+    Rm {
+        path: String,
+        recursive: bool,
+        force: bool,
+    },
     /// Move an entry; into `to` when `to` is a directory, else replacing a file at `to`.
     Mv { from: String, to: String },
 }
@@ -201,7 +205,7 @@ pub enum WriteCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry."
+    description = "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or directory (a whole tree with recursive), mv moves an entry."
 )]
 pub struct WriteArgs {
     pub command: WriteCommand,
@@ -226,6 +230,12 @@ pub struct WriteArgs {
     /// mkdir only: make missing parents too, and accept a directory that exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parents: bool,
+    /// rm only: remove a directory and everything in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+    /// rm only: succeed silently if the path is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
     /// mv only: the entry to move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
@@ -410,6 +420,10 @@ impl TryFrom<WriteArgs> for WriteInput {
         if command != WriteCommand::Mkdir {
             check.unused("parents", args.parents);
         }
+        if command != WriteCommand::Rm {
+            check.unused("recursive", args.recursive);
+            check.unused("force", args.force);
+        }
         if command != WriteCommand::Edit {
             check.unused("paths", !args.paths.is_empty());
             check.unused("old", args.old.is_some());
@@ -456,9 +470,11 @@ impl TryFrom<WriteArgs> for WriteInput {
                 path,
                 parents: args.parents,
             }),
-            WriteCommand::Rm => check
-                .needed("path", args.path)
-                .map(|path| Self::Rm { path }),
+            WriteCommand::Rm => check.needed("path", args.path).map(|path| Self::Rm {
+                path,
+                recursive: args.recursive,
+                force: args.force,
+            }),
             WriteCommand::Mv => {
                 let from = check.needed("from", args.from);
                 let to = check.needed("to", args.to);
@@ -479,6 +495,8 @@ impl From<WriteInput> for WriteArgs {
             new: None,
             all: false,
             parents: false,
+            recursive: false,
+            force: false,
             from: None,
             to: None,
         };
@@ -499,7 +517,15 @@ impl From<WriteInput> for WriteArgs {
                 parents,
                 ..bare(WriteCommand::Mkdir, Some(path))
             },
-            WriteInput::Rm { path } => bare(WriteCommand::Rm, Some(path)),
+            WriteInput::Rm {
+                path,
+                recursive,
+                force,
+            } => Self {
+                recursive,
+                force,
+                ..bare(WriteCommand::Rm, Some(path))
+            },
             WriteInput::Mv { from, to } => Self {
                 from: Some(from),
                 to: Some(to),

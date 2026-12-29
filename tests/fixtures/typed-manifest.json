@@ -141,12 +141,12 @@
     },
     {
       "id": "fs.write",
-      "description": "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or an empty directory, or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds",
+      "description": "Save piped stdin to a file, replace exact text in files, make a directory, remove a file or directory (a whole tree with -r), or move an entry in the conversation's workspace; a saved or edited file replaces the old one only when the invocation succeeds",
       "effect": "local-write",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or an empty directory, mv moves an entry.",
+        "description": "Change the conversation's workspace: put saves piped stdin to a file, edit replaces exact text in files, mkdir makes a directory, rm removes a file or directory (a whole tree with recursive), mv moves an entry.",
         "properties": {
           "all": {
             "description": "edit only: replace every place; without it `old` must be in each file exactly once.",
@@ -162,6 +162,10 @@
               "mv"
             ],
             "type": "string"
+          },
+          "force": {
+            "description": "rm only: succeed silently if the path is missing.",
+            "type": "boolean"
           },
           "from": {
             "description": "mv only: the entry to move.",
@@ -208,6 +212,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "recursive": {
+            "description": "rm only: remove a directory and everything in it.",
+            "type": "boolean"
           },
           "to": {
             "description": "mv only: where it goes; into it when it is a directory.",
