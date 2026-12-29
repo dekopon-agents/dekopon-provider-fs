@@ -55,11 +55,24 @@
             ]
           },
           "path": {
-            "description": "The entry; required by cat and stat, the workspace root for ls and du when absent, unused by diff and df.",
+            "description": "One entry. Required by cat and stat. With neither path nor paths, ls and du read the workspace root.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "description": "ls and du only. Give paths in order instead of path.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
               "null"
             ]
           },

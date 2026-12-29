@@ -213,6 +213,68 @@ fn inputs_that_mix_commands_are_refused_with_every_conflict() {
 }
 
 #[test]
+fn several_paths_are_exclusive_to_ls_and_du_and_replace_path() {
+    for (input, message) in [
+        (
+            json!({"command":"ls", "path":"a", "paths":["b"]}),
+            "ls takes either path or paths",
+        ),
+        (
+            json!({"command":"du", "paths":[]}),
+            "du needs at least one entry in paths",
+        ),
+        (
+            json!({"command":"cat", "paths":["a"]}),
+            "cat does not take paths; cat needs path",
+        ),
+        (
+            json!({"command":"stat", "path":"a", "paths":["b"]}),
+            "stat does not take paths",
+        ),
+        (
+            json!({"command":"df", "paths":["a"]}),
+            "df does not take paths",
+        ),
+        (
+            json!({"command":"diff", "paths":["a"]}),
+            "diff does not take paths; diff needs old; diff needs new",
+        ),
+    ] {
+        let error = serde_json::from_value::<ReadInput>(input).unwrap_err();
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn several_paths_keep_stdout_on_a_missing_entry_under_fs_read_alone() {
+    let workspace = Workspace::new().unwrap();
+    for path in ["a", "b"] {
+        assert_eq!(typed(&workspace, &["mkdir", path], None).0, 0);
+    }
+    for (command, stdout) in [
+        ("ls", "a:\n\nb:\n"),
+        (
+            "du",
+            "path: a\nbytes: 0\nfiles: 0\ndirectories: 0\npath: b\nbytes: 0\nfiles: 0\ndirectories: 0\n",
+        ),
+    ] {
+        let ran = call(
+            &workspace,
+            StorageAccess::ReadOnly,
+            "fs.read",
+            &json!({"command": command, "paths": ["a", "nope", "b"]}),
+            None,
+        );
+        assert_eq!(ran.status, 1, "{}", ran.stderr);
+        assert_eq!(ran.stdout, stdout.as_bytes());
+        assert_eq!(
+            ran.stderr,
+            format!("fs {command}: 'nope': not-found: no such file or directory\n")
+        );
+    }
+}
+
+#[test]
 fn a_diff_with_piped_text_shows_the_change_under_fs_read_alone_and_saves_nothing() {
     let workspace = Workspace::new().unwrap();
     let saved = typed(&workspace, &["put", "f"], Some(b"a\nkeep\n"));

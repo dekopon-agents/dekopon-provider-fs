@@ -10,7 +10,8 @@ fs cat pr.diff --lines 120:180
 fs cat scripts/stats.py | python -
 fs edit src/config.rs --old 'LIMIT: usize = 1024;' --new 'LIMIT: usize = 2048;'
 sed s/a/b/ notes.md | fs diff notes.md -
-fs ls -l scripts
+fs ls -l scripts src
+du -sh scripts src
 fs df
 ```
 
@@ -44,6 +45,8 @@ A principal granted only `fs.read` is refused every write command.
 The typed inputs are one closed object per capability, `command` naming the command:
 
 ```json
+{"command": "ls", "paths": ["scripts", "src"], "long": true}
+{"command": "du", "paths": ["scripts", "src"], "human": true}
 {"command": "cat", "path": "pr.diff", "slice": {"by": "lines", "from": 120, "to": 180}}
 {"command": "diff", "old": "a.rs", "new": "b.rs"}
 {"command": "mv", "from": "draft.md", "to": "reports/"}
@@ -54,12 +57,14 @@ The typed inputs are one closed object per capability, `command` naming the comm
 
 Paths are relative to the workspace root. A leading `/` names the root and `.` names the directory it is in. A path with a `..` component anywhere is refused before anything is read or changed: a command line exits 2 (`usage`), a typed input 1 (`path`), or 2 for `diff`. A path ending in `/` or `/.` names a directory: a file there is refused with `not-a-directory` before anything changes, and `put` refuses such a path outright.
 
-- **`fs ls [-l] [-h] [-d] [-a] [-A] [PATH]`** lists a directory, one name per line, directories ending in `/`. With a file it prints the file's name. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-h` with `-l` prints sizes as people read them (see below). `-d` (`--directory`) prints the directory's own entry instead, `dir/`, and reads no listing. Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
+`ls` and `du` default to the workspace root. Their typed inputs take either one `path` or a nonempty `paths` array. If a path is missing, both commands report it on stderr, print the other results and exit 1. All paths share the limit of 4,096 workspace calls.
+
+- **`fs ls [-l] [-h] [-d] [-a] [-A] [PATH...]`** lists one name per line, directories ending in `/`. With several paths it prints the files first, then each directory under a `DIR:` heading spelled as typed, with a blank line between blocks. Files and directories each keep their argument order. `-d` (`--directory`) prints each path's own entry in order, without headings or directory reads. `-l` adds kind (`d` or `-`), size in bytes and modification time in UTC. `-h` with `-l` prints sizes as people read them (see below). Names starting with a dot are always listed, so `-a` (`--all`) and `-A` (`--almost-all`) are accepted and change nothing. A listing is paged through the workspace's cursor, 1,024 entries a call, and printed page by page.
 - **`fs cat PATH [--offset N] [--limit N]`** prints bytes from `--offset` (default 0), at most `--limit` of them (default to the end). An offset past the end prints nothing.
 - **`fs cat PATH --lines A:B`** prints lines A to B, counted from 1 as `sed -n 'A,Bp'` counts them: a last line without a newline is a line and is printed without one, `A:` runs to the end, B before A prints line A alone, and a range past the end prints what there is.
 - **`fs diff OLD NEW`** prints what differs between two text files as a unified diff, and `fs diff OLD -` compares with piped text (see below).
 - **`fs stat PATH`** prints path, kind, size and modification time.
-- **`fs du [-s] [-h] [PATH]`** totals bytes, files and directories under a path, the path itself not counted. It counts the bytes in files, not disk blocks. `-h` prints the bytes as people read them. `-s` is accepted and changes nothing: `du` prints one total already.
+- **`fs du [-s] [-h] [PATH...]`** prints one total per path in argument order. Each total counts file bytes, files and directories, excluding the starting directory itself. `-h` prints the bytes as people read them. `-s` is accepted and changes nothing.
 - **`fs df [-h]`** prints the pool's usage: bytes used and the cap, files and their cap, the largest file allowed, the headroom left and which limit (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`) sets it, and the broker-wide headroom. `-h` prints the bytes as people read them.
 - **`cmd | fs put PATH`** saves piped stdin to PATH, replacing any file there. Its directory must exist. Empty stdin is refused and writes nothing (see below).
 - **`fs edit FILE... --old TEXT --new TEXT [--all]`** replaces exact text in every file, or says why not and writes nothing (see below).
@@ -163,7 +168,7 @@ The provider counts its workspace calls and bytes and stops before the broker's 
 | Bytes `put` writes (`maxWriteBytesPerInvocation`) | 16 MiB, the path counted | Refused; nothing is written |
 | Bytes `edit` reads, over all its files | 16 MiB | Refused, and it is the only thing said; nothing is written |
 | Bytes `edit` writes, over all its files | 16 MiB, the paths counted | The same |
-| Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | Refused; `du` over a very large tree is the one command that gets near it |
+| Workspace calls (`maxHostCallsPerInvocation`) | 4,096 | `ls` and `du` use one call per path plus one per page of each directory listed |
 | One read or write call | 256 KiB | `cat` never holds more than one slice; `diff` and `edit` hold their files whole |
 
 If an operator lowers a per-invocation budget, the host refuses first and the call fails as a host error.
