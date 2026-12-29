@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.4.0 - 2026-12-25
+## 0.5.0 - 2026-12-29
+
+- Accept several paths in ls and du (#11)
+
+## 0.4.0 - 2026-12-26
+
+- Make `ls -lh`, `du -sh` and `df -h` print readable sizes, instead of help or a refusal (#9)
+- Name the repository in the first fs diff-saving example (#10)
+- Release from main, without a pull request (#8)
 
 ### Added
 
