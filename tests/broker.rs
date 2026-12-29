@@ -137,6 +137,33 @@ fn read_commands_propose_fs_read() {
 }
 
 #[test]
+fn several_paths_propose_the_same_read_through_each_alias() {
+    let aliases = <FsProvider as provider::Provider>::ALIASES;
+    for command in ["ls", "du"] {
+        let alias = aliases.iter().find(|alias| alias.name == command).unwrap();
+        assert_eq!(alias.word, "fs");
+        let mut expanded = alias.args.to_vec();
+        expanded.extend(["a", "b"]);
+        let explicit = read(&[command, "a", "b"]);
+        assert_eq!(read(&expanded), explicit);
+        assert_eq!(explicit, json!({"command": command, "paths": ["a", "b"]}));
+    }
+}
+
+#[test]
+fn several_paths_are_documented_and_checked_together() {
+    for command in ["ls", "du"] {
+        let page = help(&[command, "--help"]);
+        assert!(page.contains("PATH..."), "{page}");
+        assert!(page.contains("4,096"), "{page}");
+        assert_eq!(
+            usage(&[command, "a", "../b", "c/.."], false),
+            "fs: '../b' and 'c/..' have a .. component, which fs refuses"
+        );
+    }
+}
+
+#[test]
 fn write_commands_propose_fs_write() {
     assert_eq!(
         write(&["put", "pr.diff"]),

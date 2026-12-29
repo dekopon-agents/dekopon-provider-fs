@@ -74,6 +74,11 @@ pub enum Unedited {
 
 #[derive(Debug)]
 pub enum FsError {
+    /// Several paths failed. The last failure determines the exit code.
+    Several {
+        earlier: Vec<FsError>,
+        last: Box<FsError>,
+    },
     /// The workspace refused a call on `path`.
     Workspace {
         op: Op,
@@ -115,6 +120,7 @@ impl FsError {
     /// The command that failed.
     const fn op(&self) -> Op {
         match self {
+            Self::Several { last, .. } => last.op(),
             Self::Workspace { op, .. }
             | Self::DotDot { op, .. }
             | Self::TooManyCalls { op, .. }
@@ -224,6 +230,12 @@ impl fmt::Display for Unedited {
 impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Several { earlier, last } => {
+                for error in earlier {
+                    writeln!(f, "{error}")?;
+                }
+                last.fmt(f)
+            }
             Self::Workspace {
                 op,
                 path,
@@ -345,6 +357,7 @@ impl fmt::Display for FsError {
 impl Failure for FsError {
     fn code(&self) -> Code {
         let code = match self {
+            Self::Several { last, .. } => return last.code(),
             Self::Workspace {
                 failure: workspace::Failure::QuotaExceeded(_),
                 ..

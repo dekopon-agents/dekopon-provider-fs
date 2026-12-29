@@ -31,9 +31,10 @@ pub struct Fs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List a directory; directories end in /
+    /// List files and directories, with / after each directory
     #[command(
-        long_about = "List a directory, one name per line, directories ending in /. With a file, print its name. -l adds kind (d or -), size in bytes and modification time (UTC). -lh prints those sizes as 1.4M or 312K, in units of 1024 and rounded up. -d prints the directory's own entry instead of what is in it. Names starting with a dot are always listed, so -a and -A change nothing.",
+        long_about = "List one name per line, directories ending in /. With several paths, print files first, then each directory under its own heading, in the order given. Try fs ls -l src tests. -d prints each path itself in order, without headings. Names starting with a dot are always listed, so -a and -A change nothing.\n\n-l adds kind (d or -), size in bytes and modification time (UTC). -lh prints those sizes as 1.4M or 312K, in units of 1024 and rounded up. All paths share 4,096 workspace calls, one per path plus one per page of up to 1,024 entries.",
+        override_usage = "fs ls [OPTIONS] [PATH...]",
         after_help = PATHS,
         disable_help_flag = true,
         arg = long_help()
@@ -54,8 +55,9 @@ enum Command {
         /// Changes nothing, as -a
         #[arg(short = 'A', long)]
         almost_all: bool,
-        /// The directory; the workspace root when absent
-        path: Option<String>,
+        /// Files or directories, defaulting to the workspace root
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
     },
     /// Print a file, whole or a slice
     #[command(
@@ -88,9 +90,10 @@ enum Command {
     /// Print an entry's kind, size and modification time
     #[command(after_help = PATHS)]
     Stat { path: String },
-    /// Total the bytes, files and directories under a path
+    /// Total the bytes, files and directories under each path
     #[command(
-        long_about = "Total the bytes, files and directories under a path, the path itself not counted. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up. One fs du makes at most 4,096 workspace calls, one per 1,024 entries of each directory.",
+        long_about = "Total the bytes, files and directories under each path in order, excluding the starting directory itself. Try fs du -sh src tests. -h prints the bytes as 1.4M or 312K, in units of 1024 and rounded up. All paths share 4,096 workspace calls, one per path plus one per page of up to 1,024 entries in each directory visited.",
+        override_usage = "fs du [OPTIONS] [PATH...]",
         after_help = PATHS,
         disable_help_flag = true,
         arg = long_help()
@@ -99,11 +102,12 @@ enum Command {
         /// Print the bytes as 1.4M or 312K
         #[arg(short = 'h')]
         human: bool,
-        /// Changes nothing: du prints one total already
+        /// Already the default, one total per path
         #[arg(short = 's')]
         summarize: bool,
-        /// The workspace root when absent
-        path: Option<String>,
+        /// Files or directories, defaulting to the workspace root
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
     },
     /// Print the pool's usage, limits and headroom
     #[command(
@@ -215,9 +219,9 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
             directory,
             all: _,
             almost_all: _,
-            path,
-        } => read(ReadInput::Ls {
-            path: path.map(checked).transpose()?,
+            paths,
+        } => read(ReadInput::LsPaths {
+            paths: all_checked(paths)?,
             long,
             human,
             directory,
@@ -258,9 +262,9 @@ pub(crate) fn propose(fs: Fs, stdin_piped: bool) -> Result<Proposal<FsProvider>,
         Command::Du {
             human,
             summarize: _,
-            path,
-        } => read(ReadInput::Du {
-            path: path.map(checked).transpose()?,
+            paths,
+        } => read(ReadInput::DuPaths {
+            paths: all_checked(paths)?,
             human,
         }),
         Command::Df { human } => read(ReadInput::Df { human }),
