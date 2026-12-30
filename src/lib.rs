@@ -2,6 +2,7 @@ mod commands;
 mod diff;
 mod edit;
 mod error;
+mod find;
 mod format;
 mod input;
 mod pool;
@@ -13,13 +14,14 @@ use dekopon_provider_sdk::provider::{
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 
 pub use error::{FsError, Op};
+pub use find::FindTerm;
 pub use input::{Against, NoReplacement, ReadInput, Replacement, Slice, WriteInput};
 pub use pool::{CHUNK, Pool, READ_LIMIT, WRITE_LIMIT};
 pub use run::{read, write};
 
 pub struct FsProvider;
 
-/// `fs.read`: ls, cat, diff, stat, du and df.
+/// `fs.read`: ls, cat, diff, stat, du, df and find.
 pub struct Read;
 
 /// `fs.write`: put, edit, mkdir, rm and mv.
@@ -43,8 +45,9 @@ impl Provider for FsProvider {
         short("stat", &["stat"]),
         short("du", &["du"]),
         short("df", &["df"]),
+        short("find", &["find"]),
     ];
-    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, diff, stat, du and df read it; put, edit, mkdir, rm and mv change it";
+    const DESCRIPTION: &'static str = "Files in the conversation's workspace: ls, cat, diff, stat, du, df and find read it; put, edit, mkdir, rm and mv change it";
     type Args = commands::Fs;
     type Capabilities = (Read, Write);
 

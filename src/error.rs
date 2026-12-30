@@ -27,6 +27,7 @@ pub enum Op {
     Diff,
     Stat,
     Du,
+    Find,
     Put,
     Edit,
     Mkdir,
@@ -42,6 +43,7 @@ impl Op {
             Self::Diff => "diff",
             Self::Stat => "stat",
             Self::Du => "du",
+            Self::Find => "find",
             Self::Put => "put",
             Self::Edit => "edit",
             Self::Mkdir => "mkdir",
@@ -246,7 +248,8 @@ impl fmt::Display for FsError {
                 path,
                 failure: refused,
             } => {
-                write!(f, "fs {}: '{}': ", op.name(), shown(path))?;
+                let path = if *op == Op::Find { path } else { shown(path) };
+                write!(f, "fs {}: '{path}': ", op.name())?;
                 failure(f, *op, refused)?;
                 if matches!(op, Op::Put | Op::Edit) {
                     f.write_str("; nothing was written")?;

@@ -289,7 +289,7 @@ fn usage_errors_name_what_is_wrong() {
 fn help_says_what_each_command_does_and_its_limits() {
     let top = help(&["--help"]);
     for word in [
-        "ls", "cat", "diff", "stat", "du", "df", "put", "edit", "mkdir", "rm", "mv",
+        "ls", "cat", "diff", "stat", "du", "df", "find", "put", "edit", "mkdir", "rm", "mv",
     ] {
         assert!(top.contains(word), "{word}: {top}");
     }
@@ -306,7 +306,7 @@ fn help_says_what_each_command_does_and_its_limits() {
         "{top}"
     );
     assert!(
-        top.contains("ls, stat, du and df also work without the fs prefix: ls -l scripts is fs ls -l scripts."),
+        top.contains("ls, stat, du, df and find also work without the fs prefix: ls -l scripts is fs ls -l scripts."),
         "{top}"
     );
     assert!(
@@ -314,9 +314,20 @@ fn help_says_what_each_command_does_and_its_limits() {
         "{top}"
     );
     assert!(
-        top.contains("ls, cat, diff, stat, du and df need fs.read"),
+        top.contains("ls, cat, diff, stat, du, df and find need fs.read"),
         "{top}"
     );
+    let find = help(&["find", "--help"]);
+    for part in [
+        "find . -type f -name '*.md'",
+        "4,096",
+        "-maxdepth",
+        "-path",
+        "-o",
+        "-print",
+    ] {
+        assert!(find.contains(part), "{part}: {find}");
+    }
     let diff = help(&["diff", "--help"]);
     for sentence in [
         "sed s/a/b/ F | fs diff F - shows a change without saving it",
@@ -377,7 +388,9 @@ fn help_says_what_each_command_does_and_its_limits() {
         }
     }
     assert!(help(&["du", "--help"]).contains("  -s\n"));
-    for command in ["cat", "diff", "stat", "put", "edit", "mkdir", "rm", "mv"] {
+    for command in [
+        "cat", "diff", "stat", "find", "put", "edit", "mkdir", "rm", "mv",
+    ] {
         let page = help(&[command, "-h"]);
         assert!(page.contains("  -h, --help"), "{page}");
         assert!(help(&[command, "--help"]).contains("  -h, --help"));
@@ -413,4 +426,48 @@ fn a_dot_dot_component_anywhere_is_a_usage_error_naming_the_path() {
         json!({"command": "mv", "from": "./a", "to": "archive/."})
     );
     assert_eq!(read(&["ls", "."]), json!({"command": "ls", "path": "."}));
+}
+
+#[test]
+fn find_and_fs_find_make_the_same_read_proposal() {
+    use dekopon_provider_sdk::provider::Provider;
+
+    let alias = FsProvider::ALIASES
+        .iter()
+        .find(|alias| alias.name == "find")
+        .unwrap();
+    assert_eq!(alias.word, "fs");
+    let args = [
+        "a",
+        "b",
+        "-maxdepth",
+        "1",
+        "-type",
+        "f",
+        "-name",
+        "*.md",
+        "-o",
+        "-path",
+        "*x*",
+        "-print",
+    ];
+    let short = read(&[alias.args, &args].concat());
+    let prefixed = read(&[&["find"][..], &args].concat());
+    assert_eq!(short, prefixed);
+    assert_eq!(
+        short,
+        json!({
+            "command": "find", "paths": ["a", "b"],
+            "expression": [{"max-depth": 1}, "file", {"name": "*.md"}, "or", {"path": "*x*"}, "print"]
+        })
+    );
+    assert_eq!(read(&["find"]), json!({"command": "find"}));
+    assert_eq!(
+        read(&["find", "-type", "d"]),
+        json!({"command": "find", "expression": ["directory"]})
+    );
+    assert_eq!(
+        usage(&["find", "../a", "b/..", "-print"], false),
+        "fs: '../a' and 'b/..' have a .. component, which fs refuses"
+    );
 }

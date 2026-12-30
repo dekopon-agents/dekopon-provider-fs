@@ -1,12 +1,13 @@
 use std::io::{BufWriter, Read, Write};
 
 use dekopon_provider_sdk::provider::workspace::{
-    EntryKind, EntryStat, Expect, Failure, StorageError,
+    DirEntry, EntryKind, EntryStat, Expect, Failure, StorageError,
 };
 
 use crate::diff::{text, unified};
 use crate::edit::{Needle, Places};
 use crate::error::{Budget, FsError, Op, Unedited, limit_name};
+use crate::find::Expression;
 use crate::format::{entry_line, size, time};
 use crate::input::{
     Against, DotDot, ReadInput, Replacement, Slice, WriteInput, names_directory, shown,
@@ -153,6 +154,14 @@ pub fn read<P: Pool, R: Read, W: Write>(
         ReadInput::Du { path, human } => du(pool, path.as_slice(), *human, out),
         ReadInput::DuPaths { paths, human } => du(pool, paths, *human, out),
         ReadInput::Df { human } => df(pool, *human, out),
+        ReadInput::Find { paths, expression } => {
+            let pool = Counted::new(pool, Op::Find);
+            let mut starts = resolve_all(Op::Find, paths)?;
+            if starts.is_empty() {
+                starts.push(resolve(Op::Find, ".")?);
+            }
+            find(&pool, &starts, &Expression::new(expression), out)
+        }
     };
     match step {
         Ok(()) | Err(Stop::Closed) => Ok(()),
@@ -512,6 +521,86 @@ fn stat<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>, out: &mut impl Writ
         )
         .as_bytes(),
     )
+}
+
+fn find<P: Pool>(
+    pool: &Counted<'_, P>,
+    starts: &[Target<'_>],
+    expression: &Expression<'_>,
+    out: &mut impl Write,
+) -> Step {
+    let mut errors = PathErrors::default();
+    for start in starts {
+        errors.record(walk(pool, start, expression, out))?;
+    }
+    errors.finish()
+}
+
+/// Resume the parent's current page after visiting a child directory. Keep only one
+/// page per ancestor and extend the workspace key and printed path independently.
+fn walk<P: Pool>(
+    pool: &Counted<'_, P>,
+    start: &Target<'_>,
+    expression: &Expression<'_>,
+    out: &mut impl Write,
+) -> Step {
+    struct Directory {
+        key_len: usize,
+        printed_len: usize,
+        entries: std::vec::IntoIter<DirEntry>,
+        cursor: Option<String>,
+    }
+
+    // An explicit empty operand names no entry. Only an omitted start defaults to ".".
+    if start.raw.is_empty() {
+        return Err(FsError::workspace(Op::Find, start.raw, Failure::NotFound).into());
+    }
+    let mut key = start.path.clone();
+    let mut printed = start.raw.to_owned();
+    let mut kind = kind_checked(pool, start)?
+        .ok_or_else(|| FsError::workspace(Op::Find, start.raw, Failure::NotFound))?
+        .kind;
+    let mut stack = Vec::new();
+    loop {
+        for _ in 0..expression.prints(&printed, kind) {
+            emit(out, format!("{printed}\n").as_bytes())?;
+        }
+        if matches!(kind, EntryKind::Directory) && stack.len() < expression.max_depth as usize {
+            let page = pool.page(&key, None)?;
+            stack.push(Directory {
+                key_len: key.len(),
+                printed_len: printed.len(),
+                entries: page.entries.into_iter(),
+                cursor: page.next_cursor,
+            });
+        }
+        loop {
+            let Some(dir) = stack.last_mut() else {
+                return Ok(());
+            };
+            key.truncate(dir.key_len);
+            printed.truncate(dir.printed_len);
+            if let Some(entry) = dir.entries.next() {
+                if !key.is_empty() {
+                    key.push('/');
+                }
+                key.push_str(&entry.name);
+                if !printed.ends_with('/') {
+                    printed.push('/');
+                }
+                printed.push_str(&entry.name);
+                kind = entry.stat.kind;
+                break;
+            }
+            if let Some(cursor) = dir.cursor.take() {
+                let page = pool.page(&key, Some(&cursor))?;
+                dir.entries = page.entries.into_iter();
+                dir.cursor = page.next_cursor;
+            } else {
+                stack.pop();
+            }
+        }
+    }
 }
 
 fn du<P: Pool>(pool: &P, paths: &[String], human: bool, out: &mut impl Write) -> Step {
