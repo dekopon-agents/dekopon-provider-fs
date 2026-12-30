@@ -133,7 +133,7 @@ enum Command {
     },
     /// Save piped stdin to a file
     #[command(
-        long_about = "Save piped stdin to PATH, replacing any file there. The new file replaces the old one all at once, when fs put itself succeeds. As in Bash, a pipe whose earlier command failed still writes what arrived. To keep the old file when a command fails, save its output in a variable first: out=$(cmd) && printf '%s\\n' \"$out\" | fs put PATH. Its directory must exist (fs mkdir -p). Empty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB, its path counted; a quota refusal writes nothing and names the limit.",
+        long_about = "Save piped stdin to PATH, replacing any file there. Its directory must exist (fs mkdir -p). The new file replaces the old one all at once, when fs put itself succeeds. As in Bash, a pipe whose earlier command failed still writes what arrived.\n\nTo keep the old file when a command fails or prints nothing, check its output before writing.\n  out=$(cmd) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" | fs put PATH\n\nEmpty stdin is refused and writes nothing, so input lost on the way in never empties a file. One fs put writes at most 16 MiB, its path counted; a quota refusal writes nothing and names the limit.",
         after_help = PATHS
     )]
     Put { path: String },

@@ -343,7 +343,8 @@ fn help_says_what_each_command_does_and_its_limits() {
     for sentence in [
         "The new file replaces the old one all at once, when fs put itself succeeds.",
         "As in Bash, a pipe whose earlier command failed still writes what arrived.",
-        "out=$(cmd) && printf '%s\\n' \"$out\" | fs put PATH",
+        "To keep the old file when a command fails or prints nothing",
+        "out=$(cmd) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" | fs put PATH",
     ] {
         assert!(put.contains(sentence), "{sentence}: {put}");
     }
