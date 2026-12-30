@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.4.0 - 2026-12-25
+## 0.9.0 - 2026-12-30
+
+- Guide readers from installing fs to saving and listing a file (#15)
+
+## 0.8.0 - 2026-12-30
+
+- Keep the old file when a command fails or prints nothing in the `fs put` examples (#14)
+
+## 0.7.0 - 2026-12-30
+
+- Add read-only workspace traversal with find and fs find (#12)
+
+## 0.6.0 - 2026-12-29
+
+- Support recursive and forced removal with fs rm (#13)
+
+## 0.5.0 - 2026-12-29
+
+- Accept several paths in ls and du (#11)
+
+## 0.4.0 - 2026-12-26
+
+- Make `ls -lh`, `du -sh` and `df -h` print readable sizes, instead of help or a refusal (#9)
+- Name the repository in the first fs diff-saving example (#10)
+- Release from main, without a pull request (#8)
 
 ### Added
 
