@@ -16,10 +16,8 @@ const STDIN: Code = Code::new("stdin").exiting(1);
 const DIFFERENT: Code = Code::new("different").exiting(1);
 const NOT_TEXT: Code = Code::new("not-text");
 
-/// The status of every failure of `diff`: 1 says the files differ, as it does for diff(1).
 const DIFF_TROUBLE: u8 = 2;
 
-/// The command a failure belongs to; its name starts every message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
     Ls,
@@ -53,77 +51,98 @@ impl Op {
     }
 }
 
-/// Which of one invocation's budgets the files of an `edit` would pass together.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Budget {
     Read,
     Write,
 }
 
-/// Why `edit` can't change one of its files.
 #[derive(Debug)]
 pub enum Unedited {
-    /// The workspace refused a call on `path`.
     Workspace {
         path: String,
         failure: workspace::Failure,
     },
-    /// The text is not in the file. `crlf`: it spans lines, and the file's lines end in CRLF.
-    NotFound { path: String, crlf: bool },
-    /// The text is there more than once, and not every place was asked for.
-    Repeated { path: String, places: Places },
+    NotFound {
+        path: String,
+        crlf: bool,
+    },
+    Repeated {
+        path: String,
+        places: Places,
+    },
 }
 
 #[derive(Debug)]
 pub enum FsError {
-    /// Several paths failed. The last failure determines the exit code.
     Several {
         earlier: Vec<FsError>,
         last: Box<FsError>,
     },
-    /// The workspace refused a call on `path`.
     Workspace {
         op: Op,
         path: String,
         failure: workspace::Failure,
     },
-    /// Each of `paths` has a `..` component, which `fs` refuses.
-    DotDot { op: Op, paths: Vec<String> },
-    /// `put` was given a path spelled as a directory (`dir/`, `dir/.`).
-    NotAFilePath { path: String },
-    /// The workspace root itself cannot be removed.
+    DotDot {
+        op: Op,
+        paths: Vec<String>,
+    },
+    NotAFilePath {
+        path: String,
+    },
     RemoveRoot,
-    /// The paths of a recursive removal exceed the write budget.
-    RemovalTooLarge { path: String },
-    /// A byte range of `cat` that would read past the per-invocation read budget.
-    ReadTooLarge { path: String, wanted: u64 },
-    /// `cat --lines` ran out of read budget at byte `at`, inside line `line`.
-    LinesStopped { path: String, line: u64, at: u64 },
-    /// Piped stdin and the path are together longer than one invocation may write.
-    StdinTooLarge { path: String },
-    /// Every file `edit` can't change, in the order they were named.
-    Unedited { files: Vec<Unedited> },
-    /// The files of one `edit` are together longer than one invocation may read or write.
-    EditTooLarge { budget: Budget },
-    /// The command would make more workspace calls than one invocation may.
-    TooManyCalls { op: Op, path: String },
-    /// `diff` printed what differs.
-    Different { old: String, new: Against },
-    /// The sides of a `diff` differ, and `side` is not text.
-    NotText { side: Against },
-    /// The two sides of a `diff` are together longer than one invocation may read.
-    DiffTooLarge { old: String, new: Against },
-    /// `put`, or `diff` with `-`, with nothing piped.
-    NoStdin { op: Op, path: String },
-    /// `put` read no bytes. The broker can hand lost stdin to the guest as end of input, so an
-    /// empty read never replaces a file.
-    EmptyStdin { path: String },
-    /// Reading piped stdin failed.
-    Stdin { op: Op, path: String, error: String },
+    RemovalTooLarge {
+        path: String,
+    },
+    ReadTooLarge {
+        path: String,
+        wanted: u64,
+    },
+    LinesStopped {
+        path: String,
+        line: u64,
+        at: u64,
+    },
+    StdinTooLarge {
+        path: String,
+    },
+    Unedited {
+        files: Vec<Unedited>,
+    },
+    EditTooLarge {
+        budget: Budget,
+    },
+    TooManyCalls {
+        op: Op,
+        path: String,
+    },
+    Different {
+        old: String,
+        new: Against,
+    },
+    NotText {
+        side: Against,
+    },
+    DiffTooLarge {
+        old: String,
+        new: Against,
+    },
+    NoStdin {
+        op: Op,
+        path: String,
+    },
+    EmptyStdin {
+        path: String,
+    },
+    Stdin {
+        op: Op,
+        path: String,
+        error: String,
+    },
 }
 
 impl FsError {
-    /// The command that failed.
     const fn op(&self) -> Op {
         match self {
             Self::Several { last, .. } => last.op(),

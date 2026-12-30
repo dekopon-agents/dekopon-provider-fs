@@ -15,7 +15,6 @@ use crate::input::{
 };
 use crate::pool::{CHUNK, Counted, Pool, WRITE_LIMIT};
 
-/// Why a command stopped early: a failure, or a reader that closed stdout.
 enum Stop {
     Failed(FsError),
     Closed,
@@ -34,15 +33,12 @@ fn emit(out: &mut impl Write, bytes: &[u8]) -> Step {
     out.write_all(bytes).map_err(|_closed| Stop::Closed)
 }
 
-/// A path as the host takes it, with the agent's spelling and whether that spelling names a
-/// directory (`dir/`, `dir/.`).
 struct Target<'a> {
     path: String,
     raw: &'a str,
     dir: bool,
 }
 
-/// The target `raw` names, or `raw` itself when it has a `..` component.
 fn target(raw: &str) -> Result<Target<'_>, String> {
     match workspace_path(raw) {
         Ok(path) => Ok(Target {
@@ -61,7 +57,6 @@ fn resolve(op: Op, raw: &str) -> Result<Target<'_>, FsError> {
     })
 }
 
-/// Every target of `raws`, or one refusal naming each with a `..` component.
 fn resolve_all(op: Op, raws: &[String]) -> Result<Vec<Target<'_>>, FsError> {
     let (mut targets, mut paths) = (Vec::with_capacity(raws.len()), Vec::new());
     for raw in raws {
@@ -85,8 +80,6 @@ fn paths_or_root(op: Op, paths: &[String]) -> Result<Vec<Target<'_>>, FsError> {
     }
 }
 
-/// Keep workspace errors until the other paths have printed. A call limit or closed
-/// stdout stops the whole command immediately.
 #[derive(Default)]
 struct PathErrors(Vec<FsError>);
 
@@ -115,7 +108,6 @@ impl PathErrors {
     }
 }
 
-/// Runs one `fs.read` command against `pool`, printing to `out`; only `diff` reads `stdin`.
 pub fn read<P: Pool, R: Read, W: Write>(
     pool: &P,
     input: &ReadInput,
@@ -169,7 +161,6 @@ pub fn read<P: Pool, R: Read, W: Write>(
     }
 }
 
-/// Runs one `fs.write` command against `pool`; `put` reads `stdin`, and `edit` prints to `out`.
 pub fn write<P: Pool, R: Read, W: Write>(
     pool: &P,
     input: &WriteInput,
@@ -212,7 +203,6 @@ pub fn write<P: Pool, R: Read, W: Write>(
         }
         WriteInput::Mv { from, to } => {
             let pool = Counted::new(pool, Op::Mv);
-            // Both operands with a `..` component are named together.
             match (target(from), target(to)) {
                 (Ok(from), Ok(to)) => mv(&pool, &from, &to),
                 (from, to) => Err(FsError::DotDot {
@@ -224,7 +214,6 @@ pub fn write<P: Pool, R: Read, W: Write>(
     }
 }
 
-/// The file at `target`, open, and its size.
 fn open<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<(P::File, u64), FsError> {
     let path = target.path.as_str();
     if target.dir {
@@ -243,7 +232,6 @@ fn open<P: Pool>(pool: &Counted<'_, P>, target: &Target<'_>) -> Result<(P::File,
     Ok((file, stat.size))
 }
 
-/// The `size` bytes of an open file.
 fn whole<P: Pool>(
     pool: &Counted<'_, P>,
     file: &P::File,
@@ -264,7 +252,6 @@ fn whole<P: Pool>(
     Ok(bytes)
 }
 
-/// The entry at `target`, refusing a file where the spelling names a directory.
 fn kind_checked<P: Pool>(
     pool: &Counted<'_, P>,
     target: &Target<'_>,
@@ -370,8 +357,6 @@ fn cat<P: Pool>(
     }
 }
 
-// Lines are counted as `sed -n 'FROM,TOp'` counts them: a last line without a newline is a line,
-// and a TO before FROM prints line FROM alone.
 fn lines<P: Pool>(
     pool: &Counted<'_, P>,
     file: &P::File,
@@ -432,7 +417,6 @@ fn diff<P: Pool, R: Read>(
         Against::Stdin => Ok(None),
         Against::File(path) => target(path).map(Some),
     };
-    // Both operands with a `..` component are named together.
     let (old, new) = match (target(old), new) {
         (Ok(old), Ok(new)) => (old, new),
         (old, new) => {
@@ -536,8 +520,8 @@ fn find<P: Pool>(
     errors.finish()
 }
 
-/// Resume the parent's current page after visiting a child directory. Keep only one
-/// page per ancestor and extend the workspace key and printed path independently.
+// Resume the parent's current page after visiting a child directory. Keep only one page per
+// ancestor and extend the workspace key and printed path independently.
 fn walk<P: Pool>(
     pool: &Counted<'_, P>,
     start: &Target<'_>,
@@ -551,7 +535,6 @@ fn walk<P: Pool>(
         cursor: Option<String>,
     }
 
-    // An explicit empty operand names no entry. Only an omitted start defaults to ".".
     if start.raw.is_empty() {
         return Err(FsError::workspace(Op::Find, start.raw, Failure::NotFound).into());
     }
@@ -740,7 +723,8 @@ fn put<P: Pool, R: Read>(
         }
         written += read as u64;
     };
-    // An empty read is what lost stdin looks like from here, so it never replaces a file.
+    // The broker can hand lost stdin to the guest as end of input, so an empty read never replaces
+    // a file.
     let failed = failed.or_else(|| {
         (written == 0).then(|| FsError::EmptyStdin {
             path: path.to_owned(),
@@ -756,7 +740,6 @@ fn put<P: Pool, R: Read>(
         .map_err(|error| pool.failed(path, error))
 }
 
-/// A file `edit` has checked: open until its commit, and read whole.
 struct Edit<'a, F> {
     path: &'a str,
     file: F,
@@ -764,7 +747,6 @@ struct Edit<'a, F> {
     places: Places,
 }
 
-/// Reads the file at `target` and finds the text in it.
 fn checked<'a, P: Pool>(
     pool: &Counted<'_, P>,
     target: &'a Target<'_>,
@@ -821,7 +803,6 @@ fn edit<P: Pool>(
             Err(FsError::Workspace { path, failure, .. }) => {
                 files.push(Unedited::Workspace { path, failure });
             }
-            // A limit is the whole call's, so it is the only thing said.
             Err(error) => return Err(error.into()),
         }
     }
@@ -938,7 +919,7 @@ fn rm<P: Pool>(
         };
     }
 
-    // remove_any accepts an absent entry. Check the operand before walking the tree.
+    // `remove_any` accepts an absent entry, so check the operand before walking the tree.
     let entry = match found(pool, target) {
         Err(FsError::Workspace {
             failure: Failure::NotFound,
@@ -946,7 +927,6 @@ fn rm<P: Pool>(
         }) if force => return Ok(()),
         result => result?,
     };
-    // Record parents before children, then queue in reverse order.
     let mut paths = vec![path.to_owned()];
     let mut bytes = path.len() as u64;
     let mut pending = Vec::new();
@@ -975,14 +955,11 @@ fn rm<P: Pool>(
 }
 
 fn mv<P: Pool>(pool: &Counted<'_, P>, from: &Target<'_>, to: &Target<'_>) -> Result<(), FsError> {
-    // As mv(1): FROM or TO spelled as a directory (`dir/`) must be one, and a directory at TO
-    // receives FROM under its own name.
     if from.dir {
         kind_checked(pool, from)?;
     }
     let at_to = kind_checked(pool, to)?;
     if to.dir && at_to.is_none() {
-        // `mv dir new/` renames a directory; a file can't become one.
         match pool.stat(&from.path)? {
             Some(EntryStat {
                 kind: EntryKind::Directory,
@@ -1014,7 +991,6 @@ fn mv<P: Pool>(pool: &Counted<'_, P>, from: &Target<'_>, to: &Target<'_>) -> Res
     pool.pool
         .rename(from, &target)
         .map_err(|StorageError { path, failure }| {
-            // The host names the side it refused; show the agent's own spelling of it.
             let named = if path.trim_matches('/') == target {
                 &target
             } else {

@@ -1,7 +1,5 @@
 use dekopon_provider_sdk::provider::workspace::{EntryKind, EntryStat};
 
-/// One `ls` line: the name, with `/` after a directory; `-l` puts kind, size and modification
-/// time before it, and `human` prints that size as `human_size` does.
 pub(crate) fn entry_line(name: &str, stat: &EntryStat, long: bool, human: bool) -> String {
     let (kind, slash) = match stat.kind {
         EntryKind::File => ('-', ""),
@@ -18,7 +16,6 @@ pub(crate) fn entry_line(name: &str, stat: &EntryStat, long: bool, human: bool) 
     }
 }
 
-/// A size in bytes: every digit, or with `human` as `human_size` prints it.
 pub(crate) fn size(bytes: u64, human: bool) -> String {
     if human {
         human_size(bytes)
@@ -27,8 +24,6 @@ pub(crate) fn size(bytes: u64, human: bool) -> String {
     }
 }
 
-/// `1.4M`, `312K` or `87`, as GNU's `-h` prints sizes: units of 1024, rounded up, with one digit
-/// after the point below 10. What would round up to 1024 of a unit is `1.0` of the next.
 fn human_size(bytes: u64) -> String {
     let bytes = u128::from(bytes);
     let (mut unit, mut suffix) = (1, "");
@@ -47,7 +42,6 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// Milliseconds since the Unix epoch as UTC, `2026-12-14T09:30:00Z`.
 pub(crate) fn time(ms: u64) -> String {
     let seconds = ms / 1000;
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
@@ -60,7 +54,6 @@ pub(crate) fn time(ms: u64) -> String {
     )
 }
 
-// The standard days-to-civil conversion, for days on or after 1970-01-01.
 const fn civil(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
@@ -78,7 +71,6 @@ const fn civil(days: u64) -> (u64, u64, u64) {
 mod tests {
     use super::{human_size, time};
 
-    // Each as `numfmt --to=iec --round=up` prints it.
     #[test]
     fn human_sizes_round_up_and_carry_into_the_next_unit() {
         for (bytes, human) in [

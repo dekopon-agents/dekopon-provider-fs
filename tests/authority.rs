@@ -1,6 +1,3 @@
-//! Reading and writing are separate grants. `fs.read` is read-only; with a read-only workspace
-//! grant, which is what a principal holding only `fs.read` gets, every write command is refused
-//! by the workspace host and changes nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -451,7 +448,6 @@ fn a_put_may_fill_the_write_budget_its_path_counted_and_one_byte_more_is_refused
     assert_eq!(cat(&workspace, path).stdout.len(), most);
 }
 
-/// Runs a command line as the broker does: the proposal it makes, then the capability it names.
 fn typed(workspace: &Workspace, words: &[&str], stdin: Option<&[u8]>) -> (u8, String) {
     let argv: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     match provider::command::<FsProvider>(&argv, stdin.is_some()) {
@@ -504,8 +500,8 @@ fn an_edit_lands_in_every_file_or_in_none() {
     );
     assert!(refused.stdout.is_empty());
     holds("old a\n", "old b\n");
-    // Named twice, `a` is not the file the second commit expects once the first is applied: the
-    // host refuses the call after the lines are printed, as it does when another writer was there.
+    // Named twice, `a` is not the file the second commit expects once the first is applied, as when
+    // another writer was there: the host refuses the call after the lines are printed.
     let refused = edit(&["b", "a", "./a"]);
     assert_eq!(refused.status, 1);
     assert!(refused.stdout.starts_with(b"b: replaced 1, at line 1\n"));

@@ -1,4 +1,3 @@
-//! Every command over an in-memory pool behind `Pool`, as the provider runs over the workspace.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::{Cell, RefCell};
@@ -18,7 +17,7 @@ use dekopon_provider_sdk::provider::workspace::{
 use dekopon_provider_sdk::provider::{self, Failure as _};
 
 const PAGE: usize = 2;
-const MTIME: u64 = 1_765_708_200_000; // 2025-12-14T10:30:00Z
+const MTIME: u64 = 1_765_708_200_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Node {
@@ -26,8 +25,6 @@ enum Node {
     Dir,
 }
 
-/// A pool with the host's path rules, two-entry list pages, commits that land together when the
-/// command succeeds, an optional `pool-bytes` cap, and an optional path whose commit is refused.
 struct Tree {
     nodes: RefCell<BTreeMap<String, Node>>,
     cap: Option<u64>,
@@ -40,7 +37,6 @@ struct Tree {
     queue: RefCell<Vec<Commit>>,
 }
 
-/// A queued commit, and for `Expect::Unchanged` the file it was given.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Commit {
     path: String,
@@ -48,7 +44,6 @@ struct Commit {
     unchanged: Option<Opened>,
 }
 
-/// An open file; `id` counts the opens, and `read` the bytes read through it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Opened {
     id: usize,
@@ -109,7 +104,6 @@ impl Tree {
         self
     }
 
-    /// Ends an invocation as the host does: its commits land if it succeeded, else none does.
     fn finish<T>(&self, result: Result<T, FsError>) -> Result<T, FsError> {
         let removals = self.removals.take();
         if result.is_ok() && !removals.is_empty() {
@@ -240,7 +234,6 @@ impl Pool for Tree {
         Ok(stat_of(&Node::File(file.bytes.clone())))
     }
     fn read_at(&self, file: &Opened, offset: u64, max: u32) -> Result<Vec<u8>, StorageError> {
-        // The host caps every read at 256 KiB.
         let start = usize::try_from(offset).unwrap().min(file.bytes.len());
         let end = (start + max.min(CHUNK) as usize).min(file.bytes.len());
         file.read.set(file.read.get() + end - start);
@@ -287,7 +280,6 @@ impl Pool for Tree {
         })
     }
     fn write_at(&self, file: &Staged, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
-        // A staged file counts beside the committed one it replaces.
         let staged = file.bytes.borrow().len() as u64;
         if let Some(cap) = self.cap {
             let used = self.used() + staged;
@@ -412,7 +404,6 @@ fn text(pool: &Tree, input: ReadInput) -> String {
     String::from_utf8(run(pool, input).expect("read succeeds")).unwrap()
 }
 
-/// What a read command prints, from the words the agent types after `fs`.
 fn typed(pool: &Tree, words: &[&str]) -> String {
     text(pool, read_input(words))
 }
@@ -475,7 +466,6 @@ fn changed(pool: &Tree, input: WriteInput) -> Result<(), FsError> {
     pool.finish(result)
 }
 
-/// `fs edit`: what it printed, or its error and proof that no file changed.
 fn edit(pool: &Tree, paths: &[&str], old: &str, new: &str, all: bool) -> Result<String, FsError> {
     let before = pool.nodes.borrow().clone();
     let input = WriteInput::Edit {
@@ -493,14 +483,12 @@ fn edit(pool: &Tree, paths: &[&str], old: &str, new: &str, all: bool) -> Result<
     result.map(|()| String::from_utf8(out).unwrap())
 }
 
-/// What a refused `fs edit` says; it exits 1.
 fn unedited(pool: &Tree, paths: &[&str], old: &str, new: &str) -> String {
     let error = edit(pool, paths, old, new, false).unwrap_err();
     assert_eq!(error.code().status().get(), 1);
     error.to_string()
 }
 
-/// `sed -n 'FROM,TOp'`, for comparison.
 fn sed(data: &[u8], from: u64, to: Option<u64>) -> Vec<u8> {
     let last = to.map(|to| to.max(from));
     let mut out = Vec::new();
@@ -520,7 +508,6 @@ fn cat_prints_a_whole_file_and_byte_slices() {
     assert_eq!(text(&pool, cat("/notes.md", bytes(4, Some(3)))), "two");
     assert_eq!(text(&pool, cat("./notes.md", bytes(8, None))), "three");
     assert_eq!(text(&pool, cat("notes.md", bytes(0, Some(0)))), "");
-    // A range past the end prints what there is; an offset past the end prints nothing.
     assert_eq!(text(&pool, cat("notes.md", bytes(10, Some(100)))), "ree");
     assert_eq!(text(&pool, cat("notes.md", bytes(99, Some(5)))), "");
     assert_eq!(text(&pool, cat("./scripts/./stats.py", None)), "print(1)\n");
@@ -529,7 +516,6 @@ fn cat_prints_a_whole_file_and_byte_slices() {
 #[test]
 fn cat_lines_count_as_sed_does() {
     let pool = Tree::fixture();
-    // The last line has no newline and is still line 3, printed without one.
     assert_eq!(text(&pool, cat("notes.md", lines(3, Some(3)))), "three");
     assert_eq!(
         text(&pool, cat("notes.md", lines(2, Some(3)))),
@@ -537,10 +523,8 @@ fn cat_lines_count_as_sed_does() {
     );
     assert_eq!(text(&pool, cat("notes.md", lines(1, Some(1)))), "one\n");
     assert_eq!(text(&pool, cat("notes.md", lines(2, None))), "two\nthree");
-    // Past the end: what there is, then nothing.
     assert_eq!(text(&pool, cat("notes.md", lines(3, Some(9)))), "three");
     assert_eq!(text(&pool, cat("notes.md", lines(4, Some(9)))), "");
-    // TO before FROM prints line FROM alone, as sed does.
     assert_eq!(text(&pool, cat("notes.md", lines(2, Some(1)))), "two\n");
     let empty = Tree::new(&[("empty", Some(b""))]);
     assert_eq!(text(&empty, cat("empty", lines(1, None))), "");
@@ -548,7 +532,6 @@ fn cat_lines_count_as_sed_does() {
 
 #[test]
 fn cat_lines_match_sed_across_host_reads() {
-    // Lines of every length straddle the 256 KiB read boundaries.
     let mut data = Vec::new();
     let mut length = 0;
     while data.len() < 3 * CHUNK as usize + 1000 {
@@ -592,15 +575,12 @@ fn cat_refuses_a_range_past_the_read_budget_naming_the_slice_to_use() {
     assert!(message.contains("'huge.bin'"), "{message}");
     assert!(message.contains("16 MiB"), "{message}");
     assert!(message.contains("--offset"), "{message}");
-    // A slice inside the budget reads.
     assert_eq!(
         run(&pool, cat("huge.bin", bytes(READ_LIMIT - 4, Some(8))))
             .unwrap()
             .len(),
         5
     );
-    // --lines reads until the budget, then names the byte to read on from, which a fresh
-    // invocation reaches without reading the first 16 MiB again.
     let error = run(&pool, cat("huge.bin", lines(1, None))).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -660,7 +640,6 @@ fn put_saves_stdin_and_cat_reads_it_back() {
     assert_eq!(text(&pool, cat("notes.md", None)), "new\n");
 }
 
-/// A reader that fails, as stdin lost on the way in can.
 struct Broken;
 
 impl std::io::Read for Broken {
@@ -718,7 +697,6 @@ fn a_path_spelled_as_a_directory_must_be_one() {
         )
     };
     let rm = |path: &str| changed(&pool, remove(path, false, false));
-    // A file named with a trailing / or /. is refused before anything changes.
     for (result, said) in [
         (
             mv("draft", "archive/"),
@@ -769,7 +747,6 @@ fn a_path_spelled_as_a_directory_must_be_one() {
         }),
         "fs ls: 'archive/.': not-a-directory"
     );
-    // Without the slash a file is still replaced, and with it a directory still answers.
     mv("draft", "archive").unwrap();
     assert_eq!(pool.file("archive").unwrap(), b"draft\n");
     mv("archive", "scripts/").unwrap();
@@ -807,7 +784,6 @@ fn a_dot_dot_component_is_refused_before_anything_changes() {
             },
         )
     };
-    // Collapsed first, `archive/..` would be the root while `archive` is a file.
     for (result, said) in [
         (mv("folder/a", "archive/.."), "fs mv: 'archive/..'"),
         (mv("archive/../d", "e"), "fs mv: 'archive/../d'"),
@@ -980,7 +956,7 @@ fn rm_recursive_queues_the_whole_tree_and_leaves_its_neighbor() {
         ("repo2", None),
         ("repo2/file", Some(b"kept")),
     ]);
-    pool.max_call_bytes = 24; // Several batches, all pending until success.
+    pool.max_call_bytes = 24;
     let before = pool.nodes.borrow().clone();
     let input = remove("./repo/", true, false);
     let queued = write(&pool, &input, None::<&[u8]>, &mut Vec::new());
@@ -1322,7 +1298,6 @@ fn ls_pages_through_the_listing() {
         ),
         "notes.md\nscripts/\n"
     );
-    // Four entries in two-entry pages.
     assert_eq!(
         text(
             &pool,
@@ -1422,7 +1397,6 @@ fn h_prints_sizes_as_gnu_does_and_without_it_every_byte_is_the_same() {
         (20_000_000, "20M"),
     ] {
         let contents = vec![b'x'; bytes];
-        // The headroom is 1,500 bytes at every size.
         let pool = Tree::new(&[("f", Some(&contents))]).capped(bytes as u64 + 1500);
         for words in [["ls", "-lh"], ["ls", "-hl"], ["ls", "-lah"], ["ls", "-hAl"]] {
             let line = format!("- {human:>12} 2025-12-14T10:30:00Z f\n");
@@ -1510,7 +1484,6 @@ fn edit_replaces_the_one_place_in_each_file_and_says_the_line() {
     );
     assert_eq!(pool.file("a.rs").unwrap(), b"#![deny(x)]\nfn a() {}\n");
     assert_eq!(pool.file("src/b.rs").unwrap(), b"\n\n  #![deny(x)]");
-    // Empty text deletes, here everything there is.
     edit(&pool, &["a.rs"], "fn a() {}\n", "", false).unwrap();
     assert_eq!(pool.file("a.rs").unwrap(), b"#![deny(x)]\n");
     edit(&pool, &["a.rs"], "#![deny(x)]\n", "", false).unwrap();
@@ -1540,7 +1513,6 @@ fn edit_refuses_text_that_is_missing_or_there_more_than_once() {
             "one",
             "--old is there 4 times, at lines 1, 3, 5; add surrounding lines, or pass --all",
         ),
-        // Places that overlap count as two.
         (
             "aaa",
             "aa",
@@ -1586,14 +1558,12 @@ fn edit_all_replaces_every_place_from_left_to_right() {
     );
 }
 
-/// Every place of `old` in `file`, overlapping ones too, found the slow way.
 fn everywhere(file: &[u8], old: &[u8]) -> usize {
     file.windows(old.len()).filter(|part| *part == old).count()
 }
 
 #[test]
 fn edit_finds_what_a_plain_search_finds() {
-    // Every text of up to five letters over a file of two letters that repeats in part.
     let file = "abaababaabaababaababbaabab";
     let pool = Tree::new(&[("f", Some(file.as_bytes()))]);
     for length in 1..=5 {
@@ -1626,7 +1596,6 @@ fn edit_finds_what_a_plain_search_finds() {
 
 #[test]
 fn edit_changes_no_other_byte() {
-    // One match crosses the boundary between two host reads, and the file is over 256 KiB.
     let mut big: Vec<u8> = (0..2 * CHUNK + 77).map(|at| (at % 251) as u8).collect();
     let at = CHUNK as usize - 3;
     big[at..at + 6].copy_from_slice(b"NEEDLE");
@@ -1675,7 +1644,6 @@ fn edit_names_every_file_it_cant_change_and_changes_none() {
          fs edit: 'dir': is-a-directory; nothing was written\n\
          fs edit: 'b/': not-a-directory; nothing was written"
     );
-    // A typed input can name a path the command line refuses.
     assert_eq!(
         unedited(&pool, &["a", "../b", "c/.."], "old", "new"),
         "fs edit: '../b', 'c/..': the paths have a .. component, which fs refuses"
@@ -1691,7 +1659,6 @@ fn edit_commits_expect_the_files_it_read_and_a_refused_commit_fails_it() {
         all: false,
     };
     write(&pool, &input, None::<Cursor<Vec<u8>>>, &mut Vec::new()).unwrap();
-    // Two opens, each read to its end, each the file its commit expects to be unchanged.
     let commit = |path: &str, id| Commit {
         path: path.to_owned(),
         bytes: format!("new {path}").into_bytes(),
@@ -1722,7 +1689,6 @@ fn edit_stops_at_the_limits_and_says_which() {
         ("more", Some(&more)),
         ("small", Some(b"b")),
     ]);
-    // The limit is all it says, though `half` lacks the text too.
     assert_eq!(
         unedited(&pool, &["half", "more"], "b", "c"),
         "fs edit: the files are together longer than the 16777216 bytes (16 MiB) one fs edit may read; edit fewer or smaller files at a time; nothing was written"
@@ -1733,7 +1699,6 @@ fn edit_stops_at_the_limits_and_says_which() {
         unedited(&pool, &["small", "more"], "b", &"c".repeat(room)),
         over
     );
-    // One file and its path may fill the budget, and not pass it by a byte.
     assert_eq!(unedited(&pool, &["more"], "b", &"c".repeat(room + 1)), over);
     let full = edit(&pool, &["more"], "b", &"c".repeat(room), false).unwrap();
     assert_eq!(full, "more: replaced 1, at line 1\n");
@@ -1753,8 +1718,6 @@ fn edit_stops_at_the_limits_and_says_which() {
     );
 }
 
-/// `fs diff OLD NEW`, or `fs diff OLD -` when `stdin` is given: what it printed, its status and
-/// what it said. The pool never changes.
 fn diff(pool: &Tree, old: &str, new: &str, stdin: Option<&[u8]>) -> (String, u8, String) {
     let before = pool.nodes.borrow().clone();
     let input = ReadInput::Diff {
@@ -1777,8 +1740,6 @@ fn diff(pool: &Tree, old: &str, new: &str, stdin: Option<&[u8]>) -> (String, u8,
     (String::from_utf8(out).unwrap(), status, said)
 }
 
-/// Runs native `git apply` on `patch` in a folder of its own holding `files`, and returns what
-/// they hold then.
 fn git_apply(files: &[(&str, &[u8])], patch: &str) -> Vec<Vec<u8>> {
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1878,7 +1839,6 @@ fn git_apply_turns_old_into_new_and_leaves_new_alone() {
         ("f", "", "a\n"),
         ("f", "a\nb\n", ""),
         ("f", "a\r\nb\r\n", "a\r\nc\r\n"),
-        // A carriage return alone ends no line, not even the last.
         ("f", "a\rb\nc\r", "a\rx\nc\r"),
         ("f", "a\nc\r", "a\nd\r"),
         ("f", "é\n-- a/f\n", "è\n++ b/f\n"),
@@ -1921,7 +1881,6 @@ fn git_apply_turns_old_into_new_and_leaves_new_alone() {
             patch,
             "piped text compares as a file does"
         );
-        // `new` already has the change, so a patch that names it would not apply.
         let after = git_apply(&[(path, old.as_bytes()), ("new", new.as_bytes())], &patch);
         assert_eq!(after, [new.as_bytes(), new.as_bytes()], "{patch}");
     }
@@ -2040,7 +1999,6 @@ fn diff_reads_16_mib_over_both_sides_and_refuses_one_byte_more() {
     );
 }
 
-/// A reader of stdout that has gone away.
 struct Gone;
 
 impl std::io::Write for Gone {
@@ -2059,7 +2017,6 @@ fn diff_leaves_a_closed_stdout_to_the_sdk() {
         old: "a".into(),
         new: Against::File("b".into()),
     };
-    // The SDK then exits 141, as for every other command.
     read(&pool, &input, None::<Cursor<Vec<u8>>>, &mut Gone).unwrap();
 }
 

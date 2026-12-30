@@ -95,7 +95,6 @@ impl<'a> Expression<'a> {
         }
     }
 
-    /// Both AND and OR short-circuit. Every -print reached is an action that returns true.
     pub(crate) fn prints(&self, path: &str, kind: EntryKind) -> usize {
         let mut prints = 0;
         let matched = self
@@ -127,8 +126,8 @@ impl<'a> Expression<'a> {
     }
 }
 
-/// Shell globs with no special treatment of slashes or leading dots. On mismatch only
-/// the last star needs to consume another character, so the matcher never recurses.
+// Shell globs with no special treatment of slashes or leading dots. On mismatch only the last star
+// needs to consume another character, so the matcher never recurses.
 fn glob(pattern: &str, text: &str) -> bool {
     let mut pattern = pattern.chars();
     let mut text = text.chars();
@@ -160,7 +159,6 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
 }
 
-/// A bracket expression, or None for a literal '[' without a closing ']'.
 fn class(pattern: &mut std::str::Chars<'_>, c: char) -> Option<bool> {
     let mut chars = pattern.clone();
     let negated = chars.as_str().starts_with(['!', '^']);
