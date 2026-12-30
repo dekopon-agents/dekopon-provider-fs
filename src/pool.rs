@@ -8,19 +8,17 @@ use dekopon_provider_sdk::provider::{Storage, Workspace};
 
 use crate::error::{FsError, Op};
 
-/// The bytes one invocation reads: the broker's default `maxReadBytesPerInvocation`.
+// The broker's default `maxReadBytesPerInvocation`. `fs` stops at these limits first, because its
+// own message says why and the broker's doesn't.
 pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
-/// The bytes one invocation writes, its path included: the broker's default
-/// `maxWriteBytesPerInvocation`.
+// The broker's default `maxWriteBytesPerInvocation`, which counts the path too.
 pub const WRITE_LIMIT: u64 = 16 * 1024 * 1024;
-/// The workspace calls one invocation makes: the broker's default `maxHostCallsPerInvocation`.
+// The broker's default `maxHostCallsPerInvocation`.
 pub const CALL_LIMIT: u32 = 4_096;
-/// One read or write call: the broker's default `maxReadBytesPerCall`.
+// The broker's default `maxReadBytesPerCall`.
 pub const CHUNK: u32 = 256 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
 
-/// The workspace calls `fs` makes. The provider runs on `Storage<Workspace>`; tests run it on an
-/// in-memory tree.
 pub trait Pool {
     type File;
     type Staged;
@@ -29,16 +27,12 @@ pub trait Pool {
     fn read_at(&self, file: &Self::File, offset: u64, max: u32) -> Result<Vec<u8>, StorageError>;
     fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError>;
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError>;
-    /// Starts an empty staged file for `path`.
     fn stage(&self, path: &str) -> Result<Self::Staged, StorageError>;
     fn write_at(&self, file: &Self::Staged, offset: u64, bytes: &[u8]) -> Result<(), StorageError>;
-    /// Queues the staged bytes to land at their path when the invocation succeeds, if the path
-    /// then holds what `expect` says.
     fn commit(&self, file: Self::Staged, expect: Expect<&Self::File>) -> Result<(), StorageError>;
     fn discard(&self, file: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
-    /// One batch of operations to apply together when the invocation succeeds.
     fn queue(&self, ops: &[WorkspaceOp]) -> Result<(), StorageError>;
     fn rename(&self, from: &str, to: &str) -> Result<(), StorageError>;
     fn usage(&self) -> PoolUsage;
@@ -92,8 +86,6 @@ impl Pool for Storage<Workspace> {
     }
 }
 
-/// A pool whose calls and bytes are counted, so a command stops with its own message before the
-/// host's per-invocation budgets fail the invocation.
 pub(crate) struct Counted<'a, P> {
     pub(crate) pool: &'a P,
     op: Op,
@@ -111,7 +103,6 @@ impl<'a, P: Pool> Counted<'a, P> {
         }
     }
 
-    /// Counts one call on `path`, refusing it past the call budget.
     pub(crate) fn call(&self, path: &str) -> Result<(), FsError> {
         let calls = self.calls.get();
         if calls >= CALL_LIMIT {
@@ -132,7 +123,6 @@ impl<'a, P: Pool> Counted<'a, P> {
         self.op
     }
 
-    /// The bytes this invocation may still read.
     pub(crate) fn read_left(&self) -> u64 {
         READ_LIMIT.saturating_sub(self.read.get())
     }
@@ -160,7 +150,7 @@ impl<'a, P: Pool> Counted<'a, P> {
             .map_err(|error| self.failed(path, error))
     }
 
-    /// Like the SDK's queue_batched, but count the usage lookup and each batch against our limit.
+    // The SDK's `queue_batched` would make calls that our limit doesn't count.
     pub(crate) fn queue_removals(&self, root: &str, paths: Vec<String>) -> Result<(), FsError> {
         self.call(root)?;
         let limit = self.pool.usage().max_call_bytes;
@@ -192,7 +182,6 @@ impl<'a, P: Pool> Counted<'a, P> {
             .map_err(|error| self.failed(dir, error))
     }
 
-    /// Every page of a directory, one page at a time.
     pub(crate) fn pages<E: From<FsError>>(
         &self,
         dir: &str,

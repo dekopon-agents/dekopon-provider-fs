@@ -21,13 +21,10 @@ pub use run::{read, write};
 
 pub struct FsProvider;
 
-/// `fs.read`: ls, cat, diff, stat, du, df and find.
 pub struct Read;
 
-/// `fs.write`: put, edit, mkdir, rm and mv.
 pub struct Write;
 
-/// `name` typed alone runs `fs` with `args` before the agent's own.
 const fn short(name: &'static str, args: &'static [&'static str]) -> Alias {
     Alias {
         name,

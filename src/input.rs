@@ -3,50 +3,51 @@ use serde::{Deserialize, Serialize};
 
 use crate::find::{self, FindTerm};
 
-/// One read of the conversation's workspace. Paths are relative to the workspace root; a leading
-/// `/` names the root, `.` names the directory it is in, and a path with a `..` component is
-/// refused.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(try_from = "ReadArgs", into = "ReadArgs")]
 pub enum ReadInput {
-    /// List a directory, or name a file; the workspace root when `path` is absent. With
-    /// `directory`, name the directory itself. `human` prints the sizes of `long` as `1.4M`.
     Ls {
         path: Option<String>,
         long: bool,
         human: bool,
         directory: bool,
     },
-    /// List files first, then directories, unless `directory` names each entry in order.
     LsPaths {
         paths: Vec<String>,
         long: bool,
         human: bool,
         directory: bool,
     },
-    /// Print a file, whole or a slice.
-    Cat { path: String, slice: Option<Slice> },
-    /// Print a unified diff that turns the file `old` into `new`.
-    Diff { old: String, new: Against },
-    /// Print an entry's kind, size and modification time.
-    Stat { path: String },
-    /// Total the bytes, files and directories under a path; the root when absent.
-    Du { path: Option<String>, human: bool },
-    /// Print one total per path in the order given.
-    DuPaths { paths: Vec<String>, human: bool },
-    /// Print the pool's usage, limits and headroom.
-    Df { human: bool },
-    /// List matching entries under each path, starting at . when no path is given.
+    Cat {
+        path: String,
+        slice: Option<Slice>,
+    },
+    Diff {
+        old: String,
+        new: Against,
+    },
+    Stat {
+        path: String,
+    },
+    Du {
+        path: Option<String>,
+        human: bool,
+    },
+    DuPaths {
+        paths: Vec<String>,
+        human: bool,
+    },
+    Df {
+        human: bool,
+    },
     Find {
         paths: Vec<String>,
         expression: Vec<FindTerm>,
     },
 }
 
-/// What `diff` compares a file with.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Against {
-    /// Piped stdin, spelled `-`.
     Stdin,
     File(String),
 }
@@ -155,39 +156,38 @@ pub enum Slice {
     },
 }
 
-/// One change to the conversation's workspace.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(try_from = "WriteArgs", into = "WriteArgs")]
 pub enum WriteInput {
-    /// Save piped stdin to the file at `path`, replacing it when the invocation succeeds.
-    Put { path: String },
-    /// Replace exact text in every file, or in none; at every place with `all`, else at the one
-    /// place it is.
+    Put {
+        path: String,
+    },
     Edit {
         paths: Vec<String>,
         replacement: Replacement,
         all: bool,
     },
-    /// Make a directory; with `parents`, make missing parents too and accept one that exists.
-    Mkdir { path: String, parents: bool },
-    /// Remove a file or directory, including its contents with `recursive`.
+    Mkdir {
+        path: String,
+        parents: bool,
+    },
     Rm {
         path: String,
         recursive: bool,
         force: bool,
     },
-    /// Move an entry; into `to` when `to` is a directory, else replacing a file at `to`.
-    Mv { from: String, to: String },
+    Mv {
+        from: String,
+        to: String,
+    },
 }
 
-/// The text an edit looks for and what it puts there: never empty, and never the same.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Replacement {
     old: String,
     new: String,
 }
 
-/// Why two texts are no `Replacement`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NoReplacement {
     EmptyOld,
@@ -270,7 +270,6 @@ pub struct WriteArgs {
     pub to: Option<String>,
 }
 
-/// Every field of a wire input that its command does not take, or needs and lacks, at once.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mismatch(Vec<String>);
 
@@ -657,13 +656,11 @@ impl JsonSchema for WriteInput {
     }
 }
 
-/// A path with a `..` component. `fs` refuses one anywhere: collapsing `dir/..` before
-/// anything is checked would let `archive/../b` name the root's `b` while `archive` is a file.
+// `fs` refuses `..` anywhere: collapsing `dir/..` before anything is checked would let
+// `archive/../b` name the root's `b` while `archive` is a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DotDot;
 
-/// The workspace path the host takes: no leading `/`, no `.` or empty component. The root is the
-/// empty string.
 pub fn workspace_path(raw: &str) -> Result<String, DotDot> {
     let mut parts: Vec<&str> = Vec::new();
     for part in raw.split('/') {
@@ -676,14 +673,11 @@ pub fn workspace_path(raw: &str) -> Result<String, DotDot> {
     Ok(parts.join("/"))
 }
 
-/// Whether `raw` names a directory by its spelling, as POSIX reads a path that ends in `/` or
-/// `/.`: whatever is there must be a directory.
 #[must_use]
 pub fn names_directory(raw: &str) -> bool {
     raw.ends_with('/') || raw.rsplit('/').next() == Some(".")
 }
 
-/// How a workspace path is shown: the root as `/`, everything else relative.
 #[must_use]
 pub fn shown(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }

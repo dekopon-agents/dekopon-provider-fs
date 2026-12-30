@@ -1,4 +1,3 @@
-//! The command line the agent types, as the broker proposes it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use dekopon_fs_provider::FsProvider;
@@ -132,7 +131,6 @@ fn read_commands_propose_fs_read() {
         json!({"command": "du", "path": "scripts"})
     );
     assert_eq!(read(&["df"]), json!({"command": "df"}));
-    // A read with stdin piped is still a read.
     assert_eq!(proposed(&["df"], true).0, "fs.read");
 }
 
@@ -216,7 +214,6 @@ fn edit_proposes_the_texts_as_typed() {
         write(&["edit", "a.rs", "b.rs", "--old", "x", "--new", "y"]),
         json!({"command": "edit", "paths": ["a.rs", "b.rs"], "old": "x", "new": "y"})
     );
-    // Without a pipe, options first, empty new text, and text that starts with a dash.
     assert_eq!(
         proposed(
             &["edit", "--all", "--old", "- item\n", "--new", "", "list.md"],
@@ -360,7 +357,6 @@ fn help_says_what_each_command_does_and_its_limits() {
     ] {
         assert!(edit.contains(sentence), "{sentence}: {edit}");
     }
-    // A usage error shows the help whole.
     let short = usage(&["edit", "f"], false);
     assert!(!short.contains("truncated"), "{short}");
     let rm = help(&["rm", "--help"]);
@@ -417,7 +413,6 @@ fn a_dot_dot_component_anywhere_is_a_usage_error_naming_the_path() {
             "{words:?}: {said}"
         );
     }
-    // `.`, a leading `./` and a trailing `/` or `/.` are still taken as typed.
     assert_eq!(
         read(&["cat", "./notes/./x"]),
         json!({"command": "cat", "path": "./notes/./x"})

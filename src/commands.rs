@@ -9,7 +9,6 @@ use crate::{FsProvider, Read, Write};
 
 const PATHS: &str = "Paths are relative to the conversation's workspace, which everyone in the conversation shares and which outlives the turn. A leading / names the workspace root, and a path with a .. component is refused.";
 
-/// `--help` alone, for the commands whose `-h` prints sizes as people read them.
 fn long_help() -> Arg {
     Arg::new("help")
         .long("help")
@@ -210,7 +209,6 @@ fn checked(path: String) -> Result<String, Usage> {
     }
 }
 
-/// `paths` as typed; every one with a `..` component is named together.
 fn all_checked(paths: Vec<String>) -> Result<Vec<String>, Usage> {
     let refused: Vec<String> = paths
         .iter()
