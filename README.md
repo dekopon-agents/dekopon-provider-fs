@@ -12,7 +12,13 @@ the directory `render.py` made. They need Dekopon 0.134.0 or later. The starter 
 so anything else you run can read or change the files. For real ones,
 [give the broker a user of its own](https://github.com/dekopon-agents/dekopon/blob/main/docs/security-model.md#current-local-process-boundary).
 
-1. Download the plugin and check it.
+1. To [install](https://dekopon-agents.github.io/providers/ship/#install)
+   `ghcr.io/dekopon-agents/provider-fs` **by digest**, add it to your full `providers.yaml`
+   (keep `cli-probe` for the starter).
+   In `broker.yaml`, replace the `providers:` list with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` and go to step 2.
+
+   **For a local file**, download the plugin and check it.
 
    ```sh
    cd providers
@@ -23,17 +29,14 @@ so anything else you run can read or change the files. For real ones,
    cd ..
    ```
 
-   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-fs` by digest instead, with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
-
-2. In `broker.yaml`, add this under `providers:`
+   In `broker.yaml`, add this under `providers:`
 
    ```yaml
      - providers/fs-provider.wasm
    ```
 
-   and this under `capabilities:`, with its indentation. Without `fs.write` the agent only reads.
+2. For either install, add this under `capabilities:` in `broker.yaml`. For read-only access,
+   omit the `fs.write` block here and `, Dekopon::Action::"fs.write"` in step 3.
 
    ```yaml
      fs:
@@ -74,10 +77,24 @@ so anything else you run can read or change the files. For real ones,
    and nothing else. Change both: it can also run `fs`,
    starting with `fs --help`.
 
-5. Check the files, start the broker and the gateway as the starter shows, and ask.
+5. For a local file, run `dekopon-brokerd check broker.yaml`. With `providerSet`, use a private check
+   directory separate from the live store.
 
    ```sh
-   dekopon-brokerd check broker.yaml
+   dekopon-brokerd check broker.yaml --provider-set providers.yaml --store check-store
+   ```
+
+   Start the broker and gateway as the starter shows, then try the prompt for your access.
+
+   **Read-only**
+
+   ```sh
+   dekopon-gatewayd fauxlack post --from alice --in dalice 'Run fs ls to list my files.'
+   ```
+
+   **Read and write**
+
+   ```sh
    dekopon-gatewayd fauxlack post --from alice --in dalice 'Save a haiku as haiku.txt, then list your files.'
    ```
 
