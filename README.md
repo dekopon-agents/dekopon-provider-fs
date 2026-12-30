@@ -116,13 +116,13 @@ Only NEW can be `-`; a file called `-` is `./-`. Files must be text, UTF-8 witho
 
 `put` streams stdin into a staged file in 256 KiB writes and `commit`s it; it never `publish`es. A committed write replaces the path all at once, when the `put` itself succeeds. A refused write, a stdin past the limit, a failed read or an empty stdin discards the staged bytes, and the old file is kept.
 
-As in Bash, a pipe whose earlier command failed still writes what arrived: `make_report | fs put report.md` replaces `report.md` with whatever `make_report` printed before it failed. To keep the old file, save the output in a variable and check the status first, then write it:
+As in Bash, a pipe whose earlier command failed still writes what arrived. `make_report | fs put report.md` replaces `report.md` with whatever `make_report` printed before it failed. To keep the old file when `make_report` fails or prints nothing, check both its status and its output before writing.
 
 ```sh
-report=$(make_report) && printf '%s\n' "$report" | fs put report.md
+report=$(make_report) && [ -n "$report" ] && printf '%s\n' "$report" | fs put report.md
 ```
 
-When `make_report` fails, `fs put` never runs. This is for text: `$( )` drops trailing newlines and `printf` adds one back, so empty output is saved as a single newline.
+This example is for text. `$( )` drops trailing newlines, so output consisting only of newlines also skips `fs put`. For nonempty text, `printf` adds one newline back.
 
 `put` never saves an empty file. The 0.128.0 broker sometimes hands piped stdin to the provider as an immediate end of input, and from inside the provider that looks exactly like empty stdin. Refusing it turns the loss into an error the agent sees (`stdin was empty, so nothing was written`) instead of an emptied file; sending the same put again lands it. `put` replaces a file only after reading its input to the end, and relies on the host to fail an input that broke partway.
 
